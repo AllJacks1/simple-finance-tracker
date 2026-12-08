@@ -1,0 +1,48 @@
+# Product
+
+<!-- impeccable:product-schema 1 -->
+
+## Platform
+
+web
+
+## Stack
+
+Static, from the user's brief: one self-contained `index.html` (Tailwind CSS via CDN, Chart.js via CDN, Google Fonts), plus `manifest.json` and `sw.js`. No build step, no backend. Hosted on any static host (GitHub Pages, Netlify, Cloudflare Pages).
+
+## Users
+
+One person tracking their own money on their own Android phone, installed from Chrome as a home-screen app. Default currency is the Philippine peso (₱), and accounts include cash, bank accounts, e-wallets (for example GCash, Maya) and credit cards. Logging happens in short moments during the day: after a coffee, on a commute, at the checkout.
+
+## Product Purpose
+
+Know where the money is and where it went, without handing financial data to any server. Success means logging an expense takes a tap or two, and the person can answer "how much can I safely spend?" and "what is due soon?" at a glance.
+
+## Positioning
+
+Local-first and private by construction: every record lives in IndexedDB on the device, the app works fully offline, and backups are files the person owns.
+
+## Capabilities and Constraints
+
+- Accounts: cash, bank, e-wallet, credit card (debt, limit, statement and due days).
+- Transactions: expense, income, transfer; splits across categories; compressed receipt photos.
+- Budgets (daily, weekly, monthly; per category or overall), recurring bills with auto-logging, sinking funds, quick-add templates.
+- Insights over today, this week, this month, this year or a custom range.
+- Backup: JSON export and import, CSV export, demo data, clear all data.
+- Transfers never count as spending. Net worth = liquid balances − card debt. Safe-to-spend = liquid balances − earmarked sinking funds.
+- First launch starts empty, with prompts to add an account or load demo data (user decision, 2026-12-08).
+
+## Brand Commitments
+
+The user's brief pins the visual system: tinted off-white and obsidian grounds, hairline borders over shadows, Plus Jakarta Sans with tabular figures, semantic emerald / amber / rose, and Indigo as the single action accent (user decision, 2026-12-08). App name "Pitaka" (Filipino for wallet) is a working name chosen during the build, not a confirmed brand.
+
+## Evidence on Hand
+
+No real user data, testimonials or brand assets. Demo data is synthetic and must stay labelled as demo data.
+
+## Product Principles
+
+1. The phone is the source of truth; nothing leaves it unless the person exports it.
+2. Logging must be faster than forgetting.
+3. Numbers are the interface: aligned, legible and never ambiguous about sign.
+4. Color means something (money in, warning, overspend, action) or it is not used.

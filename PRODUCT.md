@@ -29,7 +29,9 @@ Local-first and private by construction: every record lives in IndexedDB on the 
 - Budgets (daily, weekly, monthly; per category or overall), recurring bills with auto-logging, sinking funds, quick-add templates.
 - Insights over today, this week, this month, this year or a custom range.
 - Backup: JSON export and import, CSV export, demo data, clear all data.
-- Transfers never count as spending. Net worth = liquid balances − card debt. Safe-to-spend = liquid balances − earmarked sinking funds.
+- Send to person (user decision, 2026-12-08): with no server, two copies of the app exchange QR codes. The receiver shows a "receive" code (display name + one receiving account, no balances); the sender scans it, records the amount, then shows a "receipt" code the receiver scans to record it on their phone. Each send is either a gift/payment (an expense/income under "Sent to people"/"From people" or another category) or a loan/repayment (`loan` type, never counted as spending or income; a running balance per contact). Scanned people are saved as contacts. Receipts are not signed, so the receiver always confirms before anything is saved.
+- Transfers and loans never count as spending. Net worth = liquid balances − card debt (money others owe you is shown in People, not added to net worth). Safe-to-spend = liquid balances − earmarked sinking funds.
+- Releases: bump `VERSION` in `sw.js` on every deploy so installed copies pick up the update and offer a reload. The IndexedDB version only goes up: once a phone has opened v2, a page built for v1 cannot open its data. Never roll back by redeploying an older `index.html` as-is; ship a fix that keeps `FinanceDB.version` at or above the highest version ever released.
 - First launch starts empty, with prompts to add an account or load demo data (user decision, 2026-12-08).
 
 ## Brand Commitments

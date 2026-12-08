@@ -1,5 +1,5 @@
 /* Pitaka service worker: precache on install, stale-while-revalidate at runtime. */
-const VERSION = 'pitaka-v1';
+const VERSION = 'pitaka-v2';
 const CACHE = `pitaka-cache-${VERSION}`;
 
 const CORE = ['./', './index.html', './manifest.json'];
@@ -8,6 +8,9 @@ const CORE = ['./', './index.html', './manifest.json'];
 const CDN = [
   'https://cdn.tailwindcss.com/3.4.16',
   'https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js',
+  // QR tools for send-to-person: a generator, and a decoder for browsers without a built-in one.
+  'https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js',
+  'https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js',
 ];
 
 const FONT_CSS =
@@ -39,7 +42,8 @@ self.addEventListener('install', (event) => {
   event.waitUntil(
     (async () => {
       const cache = await caches.open(CACHE);
-      await cache.addAll(CORE);
+      // Bypass the HTTP cache so an update never precaches a stale copy of the app.
+      await cache.addAll(CORE.map((url) => new Request(url, { cache: 'reload' })));
       // CDN and fonts are best effort: a slow CDN must not block installation.
       await Promise.allSettled([
         ...CDN.map(async (url) => {

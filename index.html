@@ -305,6 +305,11 @@ const ICONS = {
   bolt: '<path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/>',
   coins: '<circle cx="8" cy="8" r="6"/><path d="M18.09 10.37A6 6 0 1 1 10.34 18"/><path d="M7 6h1v4"/><path d="m16.71 13.88.7.71-2.82 2.82"/>',
   minus: '<path d="M5 12h14"/>',
+  handshake: '<path d="m11 17 2 2a1 1 0 1 0 3-3"/><path d="m14 14 2.5 2.5a1 1 0 1 0 3-3l-3.88-3.88a3 3 0 0 0-4.24 0l-.88.88a1 1 0 1 1-3-3l2.81-2.81a5.79 5.79 0 0 1 7.06-.87l.47.28a2 2 0 0 0 1.42.25L21 4"/><path d="m21 3 1 11h-2"/><path d="M3 3 2 14l6.5 6.5a1 1 0 1 0 3-3"/><path d="M3 4h8"/>',
+  qr: '<rect width="5" height="5" x="3" y="3" rx="1"/><rect width="5" height="5" x="16" y="3" rx="1"/><rect width="5" height="5" x="3" y="16" rx="1"/><path d="M21 16h-3a2 2 0 0 0-2 2v3"/><path d="M21 21v.01"/><path d="M12 7v3a2 2 0 0 1-2 2H7"/><path d="M3 12h.01"/><path d="M12 3h.01"/><path d="M12 16v.01"/><path d="M16 12h1"/><path d="M21 12v.01"/><path d="M12 21v-1"/>',
+  scan: '<path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><path d="M7 12h10"/>',
+  users: '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
+  send: '<path d="M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z"/><path d="m21.854 2.147-10.94 10.939"/>',
 };
 function icon(name, cls = 'h-5 w-5') {
   return `<svg class="${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ICONS.dots}</svg>`;
@@ -324,9 +329,10 @@ const ACCOUNT_TYPES = {
    ===================================================================== */
 const FinanceDB = {
   name: 'pitaka-finance',
-  version: 1,
+  // v2 (Dec 2026) adds the contacts store for send-to-person. Upgrades are additive only.
+  version: 2,
   db: null,
-  STORES: ['accounts', 'transactions', 'categories', 'budgets', 'recurring', 'goals', 'templates', 'settings'],
+  STORES: ['accounts', 'transactions', 'categories', 'budgets', 'recurring', 'goals', 'templates', 'settings', 'contacts'],
 
   open() {
     return new Promise((resolve, reject) => {
@@ -345,7 +351,11 @@ const FinanceDB = {
       };
       req.onsuccess = () => {
         this.db = req.result;
-        this.db.onversionchange = () => this.db.close();
+        this.db.onversionchange = () => {
+          // A newer version of the app opened the database in another window.
+          this.db.close();
+          toast('Pitaka was updated in another window. Reload to keep going.', { action: 'Reload', onAction: () => location.reload(), duration: 600000 });
+        };
         resolve(this.db);
       };
       req.onerror = () => reject(req.error);
@@ -407,7 +417,7 @@ const FinanceDB = {
 const DEFAULT_SETTINGS = { currency: '₱', theme: 'system', heroMode: 'networth', seeded: false };
 
 const state = {
-  accounts: [], transactions: [], categories: [], budgets: [], recurring: [], goals: [], templates: [],
+  accounts: [], transactions: [], categories: [], budgets: [], recurring: [], goals: [], templates: [], contacts: [],
   settings: { ...DEFAULT_SETTINGS },
   acc: new Map(), cat: new Map(),
   persisted: null, storageEstimate: null,
@@ -431,14 +441,16 @@ const DEFAULT_CATEGORIES = [
   { id: 'cat-health', name: 'Health', type: 'expense', color: '#F43F5E', icon: 'heart' },
   { id: 'cat-entertainment', name: 'Entertainment', type: 'expense', color: '#A855F7', icon: 'film' },
   { id: 'cat-subscriptions', name: 'Subscriptions', type: 'expense', color: '#6366F1', icon: 'repeat' },
+  { id: 'cat-p2p-sent', name: 'Sent to people', type: 'expense', color: '#14B8A6', icon: 'gift' },
   { id: 'cat-other', name: 'Other', type: 'expense', color: '#78716C', icon: 'dots' },
   { id: 'cat-salary', name: 'Salary', type: 'income', color: '#10B981', icon: 'briefcase' },
   { id: 'cat-freelance', name: 'Freelance', type: 'income', color: '#14B8A6', icon: 'laptop' },
+  { id: 'cat-p2p-received', name: 'From people', type: 'income', color: '#0EA5E9', icon: 'gift' },
   { id: 'cat-other-income', name: 'Other Income', type: 'income', color: '#84CC16', icon: 'coins' },
 ];
 
 async function loadState() {
-  const [accounts, transactions, categories, budgets, recurring, goals, templates, settingsRows] = await Promise.all(
+  const [accounts, transactions, categories, budgets, recurring, goals, templates, settingsRows, contacts] = await Promise.all(
     FinanceDB.STORES.map((s) => FinanceDB.getAll(s)),
   );
   state.accounts = accounts.sort((a, b) => (a.order ?? 0) - (b.order ?? 0) || String(a.createdAt).localeCompare(String(b.createdAt)));
@@ -449,6 +461,7 @@ async function loadState() {
   state.recurring = recurring.sort((a, b) => a.nextDueDate.localeCompare(b.nextDueDate));
   state.goals = goals;
   state.templates = templates.sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+  state.contacts = contacts.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
   state.settings = { ...DEFAULT_SETTINGS };
   settingsRows.forEach((r) => { state.settings[r.key] = r.value; });
   state.acc = new Map(state.accounts.map((a) => [a.id, a]));
@@ -492,6 +505,7 @@ function applyTx(accMap, t, sign) {
   if (t.type === 'expense') move(t.accountId, 'out');
   else if (t.type === 'income') move(t.accountId, 'in');
   else if (t.type === 'transfer') { move(t.accountId, 'out'); move(t.toAccountId, 'in'); }
+  else if (t.type === 'loan') move(t.accountId, t.p2pDir === 'in' ? 'in' : 'out');
 }
 
 function cloneAccounts(ids) {
@@ -499,13 +513,16 @@ function cloneAccounts(ids) {
   return new Map(state.accounts.filter((a) => want.has(a.id)).map((a) => [a.id, { ...a }]));
 }
 
-async function saveTransaction(t, prev = null) {
+async function saveTransaction(t, prev = null, { contact = null, category = null } = {}) {
   const accMap = cloneAccounts([t.accountId, t.toAccountId, prev?.accountId, prev?.toAccountId]);
   if (prev) applyTx(accMap, prev, -1);
   applyTx(accMap, t, 1);
-  await FinanceDB.run(['transactions', 'accounts'], 'readwrite', (s) => {
+  const stores = ['transactions', 'accounts', ...(contact ? ['contacts'] : []), ...(category ? ['categories'] : [])];
+  await FinanceDB.run(stores, 'readwrite', (s) => {
     s.transactions.put(t);
     accMap.forEach((a) => s.accounts.put(a));
+    if (contact) s.contacts.put(contact);
+    if (category) s.categories.put({ ...category });
   });
   await loadState();
   return t;
@@ -984,21 +1001,32 @@ function emptyState({ art, title, text, actions = '' }) {
    ===================================================================== */
 const catOf = (id) => state.cat.get(id) || { name: 'Uncategorized', color: '#71717A', icon: 'tag' };
 const accName = (id) => state.acc.get(id)?.name || 'Removed account';
+const peerNameOf = (t) => state.contacts.find((c) => c.id === t.peerId)?.name || t.peerName || 'someone';
 
 function iconBubble(name, color, size = 'h-10 w-10', iconSize = 'h-[18px] w-[18px]') {
   return `<span class="ico ${size}" style="background:${hexA(color, 0.13)};color:${color}">${icon(name, iconSize)}</span>`;
 }
 
 function txVisual(t) {
+  if (t.type === 'loan') {
+    const who = `${t.p2pDir === 'in' ? 'From' : 'To'} ${peerNameOf(t)}`;
+    return { icon: 'handshake', color: '#6366F1', title: t.note || who, sub: `${who} · Loan or repayment · ${accName(t.accountId)}` };
+  }
   if (t.type === 'transfer') return { icon: 'swap', color: '#71717A', title: t.note || 'Transfer', sub: `${accName(t.accountId)} → ${accName(t.toAccountId)}` };
   if (t.splits?.length) return { icon: 'split', color: '#6366F1', title: t.note || 'Split purchase', sub: `${t.splits.length} categories · ${accName(t.accountId)}` };
   const c = catOf(t.categoryId);
+  if (t.peerId) {
+    const who = `${t.p2pDir === 'in' ? 'From' : 'To'} ${peerNameOf(t)}`;
+    return { icon: c.icon, color: c.color, title: t.note || who, sub: `${who} · ${c.name} · ${accName(t.accountId)}` };
+  }
   return { icon: c.icon, color: c.color, title: t.note || c.name, sub: `${c.name} · ${accName(t.accountId)}` };
 }
 
 function amountHtml(t, cls = 'text-[15px]') {
   if (t.type === 'income') return `<span class="${cls} font-semibold text-emerald-600 dark:text-emerald-400">${money(t.amount, { sign: true })}</span>`;
   if (t.type === 'transfer') return `<span class="${cls} font-semibold text-zinc-500 dark:text-zinc-400">${money(t.amount)}</span>`;
+  // Loans move money but are neither income nor spending: signed, in the neutral tone.
+  if (t.type === 'loan') return `<span class="${cls} font-semibold text-zinc-500 dark:text-zinc-400">${money(t.p2pDir === 'in' ? t.amount : -t.amount, { sign: true })}</span>`;
   return `<span class="${cls} font-semibold text-zinc-900 dark:text-zinc-50">${money(-t.amount)}</span>`;
 }
 
@@ -1114,7 +1142,7 @@ function viewHome() {
     })}</div>
     <p class="muted mt-4 px-2 text-center text-[12.5px] leading-relaxed">No sign-up, no server. Back up any time from Insights → Data.</p>`;
   }
-  return heroCard() + accountsRail() + quickAddRail() + upcomingCard() + recentCard();
+  return heroCard() + accountsRail() + quickAddRail() + peopleCard() + upcomingCard() + recentCard();
 }
 
 function heroCard() {
@@ -1280,7 +1308,7 @@ function filteredTransactions() {
       if (t.categoryId !== f.categoryId && !inSplit) return false;
     }
     if (q) {
-      const hay = [t.note, catOf(t.categoryId).name, accName(t.accountId), t.toAccountId ? accName(t.toAccountId) : '', String(t.amount), nf.format(t.amount),
+      const hay = [t.note, t.peerId ? peerNameOf(t) : '', t.type === 'loan' ? 'loan' : catOf(t.categoryId).name, accName(t.accountId), t.toAccountId ? accName(t.toAccountId) : '', String(t.amount), nf.format(t.amount),
         ...(t.splits || []).flatMap((s) => [s.note, catOf(s.categoryId).name])].join(' ').toLowerCase();
       if (!hay.includes(q)) return false;
     }
@@ -1290,13 +1318,13 @@ function filteredTransactions() {
 
 function viewTransactions() {
   const f = ui.txFilter;
-  const types = [['all', 'All'], ['expense', 'Expenses'], ['income', 'Income'], ['transfer', 'Transfers']];
+  const types = [['all', 'All'], ['expense', 'Expenses'], ['income', 'Income'], ['transfer', 'Transfers'], ['loan', 'Loans']];
   const catSel = f.categoryId ? catOf(f.categoryId).name : 'Category';
   const accSel = f.accountId ? accName(f.accountId) : 'Account';
   return `
     <div class="relative">
       <span class="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-zinc-400">${icon('search', 'h-[18px] w-[18px]')}</span>
-      <input id="tx-search" type="search" class="field pl-10" placeholder="Search notes, categories, amounts" value="${esc(f.q)}" autocomplete="off" enterkeyhint="search" aria-label="Search transactions" />
+      <input id="tx-search" type="search" class="field pl-10" placeholder="Search notes, people, amounts" value="${esc(f.q)}" autocomplete="off" enterkeyhint="search" aria-label="Search transactions" />
     </div>
     <div class="rail -mx-5 mt-3 flex gap-2 overflow-x-auto px-5 pb-1">
       ${types.map(([v, l]) => `<button type="button" class="chip ${f.type === v ? 'chip-on' : ''}" data-action="tx-type" data-value="${v}">${l}</button>`).join('')}
@@ -1329,7 +1357,11 @@ function renderTxList() {
     return;
   }
   let inc = 0, out = 0;
-  list.forEach((t) => { if (t.type === 'income') inc += t.amount; if (t.type === 'expense') out += t.amount; });
+  const loansOnly = ui.txFilter.type === 'loan';
+  list.forEach((t) => {
+    if (t.type === 'income' || (loansOnly && t.type === 'loan' && t.p2pDir === 'in')) inc += t.amount;
+    if (t.type === 'expense' || (loansOnly && t.type === 'loan' && t.p2pDir !== 'in')) out += t.amount;
+  });
   const shown = list.slice(0, ui.txLimit);
   const groups = new Map();
   shown.forEach((t) => { const k = txDay(t); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(t); });
@@ -1537,7 +1569,7 @@ function viewInsights() {
   const a = analytics();
   const r = ui.range;
   const net = r2(a.income - a.expense);
-  const hasData = a.txs.some((t) => t.type !== 'transfer');
+  const hasData = a.txs.some((t) => t.type === 'income' || t.type === 'expense');
   const rangeCtl = `<div class="seg grid-cols-5" role="radiogroup" aria-label="Time range">
       ${RANGE_LABELS.map(([v, l]) => `<button type="button" class="seg-btn ${r.key === v ? 'seg-on' : ''}" data-action="range" data-value="${v}" role="radio" aria-checked="${r.key === v}">${l}</button>`).join('')}
     </div>
@@ -1739,7 +1771,7 @@ function mountCharts() {
     } else {
       // Walk back from today's net worth, undoing each later transaction's effect.
       const current = totals().netWorth;
-      const effect = (t) => (t.type === 'income' ? t.amount : t.type === 'expense' ? -t.amount : 0);
+      const effect = (t) => (t.type === 'income' ? t.amount : t.type === 'expense' ? -t.amount : t.type === 'loan' ? (t.p2pDir === 'in' ? t.amount : -t.amount) : 0);
       data = points.map((p) => {
         const later = state.transactions.filter((t) => new Date(t.date) >= p.end).reduce((s, t) => s + effect(t), 0);
         return r2(current - later);
@@ -1781,6 +1813,7 @@ function pickImage(useCamera) {
     const input = useCamera ? $('#file-receipt') : $('#file-receipt-gallery');
     input.value = '';
     input.onchange = () => resolve(input.files[0] || null);
+    input.oncancel = () => resolve(null);
     input.click();
   });
 }
@@ -2124,7 +2157,7 @@ async function removeTransactionWithUndo(t) {
 function openTransactionDetail(t) {
   const v = txVisual(t);
   const when = new Date(t.date);
-  const typeBadge = { expense: '<span class="badge badge-neutral">Expense</span>', income: '<span class="badge badge-good">Income</span>', transfer: '<span class="badge badge-accent">Transfer</span>' }[t.type];
+  const typeBadge = { expense: '<span class="badge badge-neutral">Expense</span>', income: '<span class="badge badge-good">Income</span>', transfer: '<span class="badge badge-accent">Transfer</span>', loan: '<span class="badge badge-accent">Loan or repayment</span>' }[t.type];
   const line = (k, val) => `<div class="flex items-start justify-between gap-4 py-2.5 text-[14px]"><span class="muted shrink-0">${k}</span><span class="min-w-0 text-right font-medium">${val}</span></div>`;
   const splits = t.splits?.length ? `<div class="mt-4"><span class="label">Split</span><div class="card-inset divide-y divide-zinc-200/70 px-3 dark:divide-zinc-800/80">${t.splits.map((s) => {
     const c = catOf(s.categoryId);
@@ -2137,21 +2170,24 @@ function openTransactionDetail(t) {
         <div class="min-w-0 flex-1"><div class="selectable truncate text-[16px] font-semibold">${esc(v.title)}</div><div class="mt-0.5">${typeBadge}</div></div></div>
       <div class="mt-4 text-[34px] font-semibold tracking-tight">${amountHtml(t, 'text-[34px]')}</div>
       <div class="mt-3 divide-y divide-zinc-200/70 dark:divide-zinc-800/80">
-        ${t.type === 'transfer' ? line('From', esc(accName(t.accountId))) + line('To', esc(accName(t.toAccountId))) : line(t.type === 'income' ? 'Into' : 'From', esc(accName(t.accountId)))}
-        ${t.type !== 'transfer' && !t.splits?.length ? line('Category', esc(catOf(t.categoryId).name)) : ''}
+        ${t.type === 'transfer' ? line('From', esc(accName(t.accountId))) + line('To', esc(accName(t.toAccountId))) : line(t.type === 'income' || (t.type === 'loan' && t.p2pDir === 'in') ? 'Into' : 'From', esc(accName(t.accountId)))}
+        ${t.peerId ? line(t.p2pDir === 'in' ? 'From' : 'To', esc(contactOf(t.peerId)?.name || t.peerName || 'Someone')) : ''}
+        ${t.type !== 'transfer' && t.type !== 'loan' && !t.splits?.length ? line('Category', esc(catOf(t.categoryId).name)) : ''}
         ${line('Date', `${relDay(when)}, ${fmtTime(when)}`)}
         ${t.note ? line('Note', `<span class="selectable break-words">${esc(t.note)}</span>`) : ''}
         ${t.recurringId ? line('Source', 'Recurring bill') : ''}
       </div>
       ${splits}
       ${t.receiptImage ? `<div class="mt-4"><span class="label">Receipt</span><button type="button" class="press block w-full overflow-hidden rounded-2xl border border-zinc-200/70 outline-none dark:border-zinc-800/80" data-receipt><img src="${t.receiptImage}" alt="Receipt photo" class="max-h-56 w-full object-cover" /></button></div>` : ''}
-      <div class="mt-6 grid grid-cols-2 gap-2">
+      ${t.peerId && t.p2pDir === 'out' ? `<button type="button" class="btn btn-secondary mt-6 w-full" data-p2p-receipt>${icon('qr', 'h-4 w-4')}Show receipt code</button>` : ''}
+      <div class="${t.peerId && t.p2pDir === 'out' ? 'mt-2' : 'mt-6'} grid grid-cols-2 gap-2">
         <button type="button" class="btn btn-danger" data-del>${icon('trash', 'h-4 w-4')}Delete</button>
         <button type="button" class="btn btn-primary" data-edit>${icon('pencil', 'h-4 w-4')}Edit</button>
       </div>`,
     mount(el, layer) {
       el.querySelector('[data-receipt]')?.addEventListener('click', () => openReceiptViewer(t.receiptImage));
-      el.querySelector('[data-edit]').onclick = () => { layer.close(); setTimeout(() => openTransactionForm(t), 60); };
+      el.querySelector('[data-p2p-receipt]')?.addEventListener('click', () => { layer.close(); setTimeout(() => openReceiptSheet(t), 60); });
+      el.querySelector('[data-edit]').onclick = () => { layer.close(); setTimeout(() => (t.peerId ? openPeerForm({ mode: 'edit', existing: t }) : openTransactionForm(t)), 60); };
       el.querySelector('[data-del]').onclick = async () => { layer.close(); await removeTransactionWithUndo(t); };
     },
   });
@@ -2708,7 +2744,7 @@ function validateBackup(json) {
     if (data[k].some((o) => !o || typeof o !== 'object' || o[key] === undefined || o[key] === null)) throw new Error(`Some “${k}” records have no ${key}.`);
   }
   for (const t of data.transactions) {
-    if (!['expense', 'income', 'transfer'].includes(t.type) || !Number.isFinite(Number(t.amount)) || !t.date) throw new Error('Some transactions are malformed.');
+    if (!['expense', 'income', 'transfer', 'loan'].includes(t.type) || !Number.isFinite(Number(t.amount)) || !t.date || (t.type === 'loan' && (!t.peerId || !['in', 'out'].includes(t.p2pDir)))) throw new Error('Some transactions are malformed.');
   }
   return data;
 }
@@ -2721,7 +2757,7 @@ async function importBackup() {
     if (!file) return;
     let data;
     try { data = validateBackup(JSON.parse(await file.text())); } catch (err) { toast(err instanceof SyntaxError ? 'That file is not valid JSON.' : err.message, { tone: 'error', duration: 6000 }); return; }
-    const counts = ['accounts', 'transactions', 'budgets', 'recurring', 'goals', 'templates'].map((k) => `<div class="flex justify-between py-1.5"><span class="muted capitalize">${k === 'goals' ? 'Sinking funds' : k === 'recurring' ? 'Recurring bills' : k}</span><span class="font-semibold">${data[k].length}</span></div>`).join('');
+    const counts = ['accounts', 'transactions', 'budgets', 'recurring', 'goals', 'templates', 'contacts'].map((k) => `<div class="flex justify-between py-1.5"><span class="muted capitalize">${k === 'goals' ? 'Sinking funds' : k === 'recurring' ? 'Recurring bills' : k === 'contacts' ? 'People' : k}</span><span class="font-semibold">${data[k].length}</span></div>`).join('');
     const ok = await confirmSheet({
       title: 'Restore this backup?',
       message: `Everything on this phone will be replaced with <span class="font-mono text-[12.5px]">${esc(file.name)}</span>. Back up first if you might need the current data.`,
@@ -2729,6 +2765,10 @@ async function importBackup() {
       confirmLabel: 'Replace and restore',
     });
     if (!ok) return;
+    // This phone's send-to-person identity stays with the phone. A backup only supplies one if
+    // the phone has none, so two phones never share an id and saved contacts elsewhere keep working.
+    const current = myProfile();
+    if (current?.peerId) data.settings = [...data.settings.filter((r) => r.key !== 'profile'), { key: 'profile', value: current }];
     try {
       await FinanceDB.replaceAll(data);
       await loadState();
@@ -2742,17 +2782,22 @@ async function importBackup() {
 
 function exportCsv(list, label) {
   if (!list.length) { toast('No transactions to export.', { tone: 'warn' }); return; }
-  const q = (v) => { const s = String(v ?? ''); return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
-  const rows = [['Date', 'Time', 'Type', 'Amount', 'Signed amount', 'Category', 'Account', 'To account', 'Note', 'Splits', 'Has receipt']];
+  const q = (v) => {
+    let s = String(v ?? '');
+    if (/^[=+\-@\t\r]/.test(s) && !/^-?\d+(\.\d+)?$/.test(s)) s = `'${s}`;
+    return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  const rows = [['Date', 'Time', 'Type', 'Amount', 'Signed amount', 'Category', 'Account', 'To account', 'Note', 'Splits', 'Has receipt', 'Person']];
   for (const t of list) {
     const d = new Date(t.date);
-    const signed = t.type === 'income' ? t.amount : t.type === 'expense' ? -t.amount : 0;
+    const signed = t.type === 'income' ? t.amount : t.type === 'expense' ? -t.amount : t.type === 'loan' ? (t.p2pDir === 'in' ? t.amount : -t.amount) : 0;
     rows.push([
       ymd(d), `${pad(d.getHours())}:${pad(d.getMinutes())}`, t.type, t.amount.toFixed(2), signed.toFixed(2),
-      t.type === 'transfer' ? '' : t.splits?.length ? 'Split' : catOf(t.categoryId).name,
+      t.type === 'transfer' || t.type === 'loan' ? '' : t.splits?.length ? 'Split' : catOf(t.categoryId).name,
       accName(t.accountId), t.toAccountId ? accName(t.toAccountId) : '', t.note || '',
       (t.splits || []).map((s) => `${catOf(s.categoryId).name}: ${Number(s.amount).toFixed(2)}${s.note ? ` (${s.note})` : ''}`).join('; '),
       t.receiptImage ? 'yes' : '',
+      t.peerId ? peerNameOf(t) : '',
     ]);
   }
   const csv = '\uFEFF' + rows.map((r) => r.map(q).join(',')).join('\r\n');
@@ -2763,7 +2808,7 @@ function exportCsv(list, label) {
 async function loadDemo() {
   const hasData = state.accounts.length || state.transactions.length;
   if (hasData) {
-    const ok = await confirmSheet({ title: 'Replace with demo data?', message: 'Your current accounts, transactions, budgets, bills and funds will be replaced by sample data. Back up first if you want to keep them.', confirmLabel: 'Load demo data' });
+    const ok = await confirmSheet({ title: 'Replace with demo data?', message: 'Your current accounts, transactions, budgets, bills, funds and saved people will be replaced by sample data. Back up first if you want to keep them.', confirmLabel: 'Load demo data' });
     if (!ok) return;
   }
   try {
@@ -2777,11 +2822,14 @@ async function loadDemo() {
 }
 
 async function clearAll() {
-  const ok = await confirmSheet({ title: 'Clear all data?', message: 'This permanently erases every account, transaction, receipt, budget, bill and fund on this phone. It cannot be undone. Export a backup first if you might need it.', confirmLabel: 'Erase everything' });
+  const ok = await confirmSheet({ title: 'Clear all data?', message: 'This permanently erases every account, transaction, receipt, budget, bill, fund and saved person on this phone. It cannot be undone. Export a backup first if you might need it.', confirmLabel: 'Erase everything' });
   if (!ok) return;
   try {
-    const keep = { currency: state.settings.currency, theme: state.settings.theme };
-    await FinanceDB.replaceAll({ categories: DEFAULT_CATEGORIES.map((c) => ({ ...c })), settings: [{ key: 'seeded', value: true }, { key: 'currency', value: keep.currency }, { key: 'theme', value: keep.theme }] });
+    const keep = { currency: state.settings.currency, theme: state.settings.theme, profile: state.settings.profile };
+    const settings = [{ key: 'seeded', value: true }, { key: 'currency', value: keep.currency }, { key: 'theme', value: keep.theme }];
+    // Keep this phone's send-to-person identity (not its receiving account), so contacts saved on other phones still work.
+    if (keep.profile?.peerId) settings.push({ key: 'profile', value: { peerId: keep.profile.peerId, name: keep.profile.name || '', receiveAccountId: null } });
+    await FinanceDB.replaceAll({ categories: DEFAULT_CATEGORIES.map((c) => ({ ...c })), settings });
     await loadState();
     ui.txFilter = { q: '', type: 'all', categoryId: '', accountId: '' };
     ui.view = 'home';
@@ -2802,6 +2850,649 @@ async function checkStorage(request = false) {
     if (navigator.storage.estimate) state.storageEstimate = await navigator.storage.estimate();
     await FinanceDB.put('settings', { key: 'storagePersisted', value: !!persisted });
   } catch (_) { state.persisted = null; }
+}
+
+/* =====================================================================
+   Send to person: QR codes between two copies of Pitaka
+   Nothing goes over a network. A "receive" code says who someone is and
+   which account they receive into. After sending, the sender shows a
+   "receipt" code; the receiver scans it so their app records it too.
+   Codes are untrusted input: everything is validated, clamped and escaped.
+   ===================================================================== */
+const P2P_VERSION = 1;
+const P2P_MAX_AMOUNT = 9999999999.99; // the amount field allows 10 digits
+const P2P_CATEGORY = { out: 'cat-p2p-sent', in: 'cat-p2p-received' };
+const ID_RE = /^[A-Za-z0-9-]{8,64}$/;
+const LIBS = {
+  qr: 'https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js',
+  jsqr: 'https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js',
+};
+
+const cleanText = (v, max) => (typeof v === 'string' ? v.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max) : '');
+/** JSON with every non-ASCII character escaped, so QR byte encoding can never mangle a name. */
+const asciiJson = (obj) => JSON.stringify(obj).replace(/[\u007f-\uffff]/g, (c) => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
+const initials = (name) => (String(name).trim().split(/\s+/).slice(0, 2).map((w) => [...w][0] || '').join('') || '?').toUpperCase();
+
+const myProfile = () => state.settings.profile || null;
+const contactOf = (id) => state.contacts.find((c) => c.id === id) || null;
+
+async function saveProfile(patch) {
+  const cur = myProfile() || { peerId: uid(), name: '', receiveAccountId: null };
+  await setSetting('profile', { ...cur, ...patch });
+  return myProfile();
+}
+
+/** Every contact's loan balance in one pass over the transactions. */
+function loanBalances() {
+  const m = new Map();
+  for (const t of state.transactions) if (t.type === 'loan' && t.peerId) m.set(t.peerId, r2((m.get(t.peerId) || 0) + (t.p2pDir === 'in' ? -t.amount : t.amount)));
+  return m;
+}
+
+/** Positive: they owe you. Negative: you owe them. */
+function loanBalance(peerId) {
+  let n = 0;
+  for (const t of state.transactions) if (t.type === 'loan' && t.peerId === peerId) n += t.p2pDir === 'in' ? -t.amount : t.amount;
+  return r2(n);
+}
+
+function loanStatusHtml(n) {
+  if (n > 0) return `<span class="text-emerald-600 dark:text-emerald-400">Owes you ${money(n)}</span>`;
+  if (n < 0) return `<span class="text-amber-600 dark:text-amber-400">You owe ${money(-n)}</span>`;
+  return 'No open loans';
+}
+
+/* ---------- Code format ---------- */
+function payCode(profile) {
+  const acc = state.acc.get(profile.receiveAccountId);
+  return asciiJson({ pitaka: P2P_VERSION, k: 'pay', p: profile.peerId, n: profile.name, a: acc.id, an: acc.name, c: state.settings.currency });
+}
+
+function receiptCode(t) {
+  const me = myProfile();
+  const fa = me.receiveAccountId && state.acc.has(me.receiveAccountId) ? me.receiveAccountId : null;
+  return asciiJson({
+    pitaka: P2P_VERSION, k: 'rcpt', id: t.p2pId,
+    f: me.peerId, fn: me.name, ...(fa ? { fa, fan: accName(fa) } : {}),
+    t: t.peerId, ta: t.peerAccountId || undefined,
+    amt: t.amount, c: state.settings.currency, m: t.type === 'loan' ? 'loan' : 'gift',
+    note: t.note ? t.note.slice(0, 60) : undefined, d: t.date,
+  });
+}
+
+/** Returns a parsed code, { error } for a Pitaka code that cannot be used, or null for anything else. */
+function parseCode(text) {
+  let o;
+  try { o = JSON.parse(String(text)); } catch (_) { return null; }
+  if (!o || typeof o !== 'object' || !('pitaka' in o)) return null;
+  if (o.pitaka !== P2P_VERSION) return { error: o.pitaka > P2P_VERSION ? 'This code is from a newer version of Pitaka. Update the app, then scan again.' : 'This Pitaka code is not valid.' };
+  const optId = (v) => (typeof v === 'string' && ID_RE.test(v) ? v : null);
+  if (o.k === 'pay') {
+    const name = cleanText(o.n, 40);
+    const accountId = typeof o.a === 'string' && o.a.length <= 64 ? o.a : null;
+    if (!optId(o.p) || !name || !accountId) return { error: 'This receive code is damaged. Ask them to show it again.' };
+    return { kind: 'pay', peerId: o.p, name, accountId, accountName: cleanText(o.an, 60) || 'their account', currency: cleanText(o.c, 4) };
+  }
+  if (o.k === 'rcpt') {
+    const amount = typeof o.amt === 'number' ? r2(o.amt) : NaN;
+    const fromName = cleanText(o.fn, 40);
+    if (!optId(o.id) || !optId(o.f) || !optId(o.t) || !fromName || !Number.isFinite(amount) || amount <= 0 || amount > P2P_MAX_AMOUNT || !['gift', 'loan'].includes(o.m)) {
+      return { error: 'This receipt is damaged. Ask them to show it again.' };
+    }
+    let date = new Date(typeof o.d === 'string' ? o.d : NaN);
+    if (Number.isNaN(date.getTime()) || date.getTime() > Date.now() + DAY || date.getTime() < Date.now() - 5 * 365 * DAY) date = new Date();
+    return {
+      kind: 'receipt', id: o.id, fromPeerId: o.f, fromName,
+      fromAccountId: typeof o.fa === 'string' && o.fa.length <= 64 ? o.fa : null, fromAccountName: cleanText(o.fan, 60),
+      toPeerId: o.t, toAccountId: typeof o.ta === 'string' && o.ta.length <= 64 ? o.ta : null,
+      amount, currency: cleanText(o.c, 4), mode: o.m, note: cleanText(o.note, 120), date,
+    };
+  }
+  return { error: 'This Pitaka code is not one this version understands.' };
+}
+
+/* ---------- QR rendering and decoding ---------- */
+const scriptLoads = new Map();
+function loadScript(src) {
+  if (!scriptLoads.has(src)) {
+    scriptLoads.set(src, new Promise((resolve, reject) => {
+      const s = document.createElement('script');
+      s.src = src;
+      s.async = true;
+      s.onload = resolve;
+      s.onerror = () => { scriptLoads.delete(src); s.remove(); reject(new Error('The QR tools need one online visit to download.')); };
+      document.head.appendChild(s);
+    }));
+  }
+  return scriptLoads.get(src);
+}
+
+async function qrSvg(text, label) {
+  await loadScript(LIBS.qr);
+  // Low error correction keeps the code sparse; it is read off a clean screen, not paper.
+  const q = qrcode(0, 'L');
+  q.addData(text, 'Byte');
+  q.make();
+  const n = q.getModuleCount(), m = 4, size = n + m * 2;
+  let d = '';
+  for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) if (q.isDark(r, c)) d += `M${c + m} ${r + m}h1v1h-1z`;
+  return `<svg viewBox="0 0 ${size} ${size}" class="block h-full w-full" shape-rendering="crispEdges" role="img" aria-label="${esc(label)}"><rect width="${size}" height="${size}" fill="#fff"/><path d="${d}" fill="#09090B"/></svg>`;
+}
+
+let nativeDetector; // undefined: not checked yet; null: unavailable
+/** Returns decode(source) for a video, image bitmap or canvas, resolving to the code's text or null. */
+async function qrDecoder() {
+  if (nativeDetector === undefined) {
+    nativeDetector = null;
+    try {
+      if ('BarcodeDetector' in window && (await BarcodeDetector.getSupportedFormats()).includes('qr_code')) nativeDetector = new BarcodeDetector({ formats: ['qr_code'] });
+    } catch (_) { nativeDetector = null; }
+  }
+  if (nativeDetector) return async (src) => (await nativeDetector.detect(src))[0]?.rawValue || null;
+  await loadScript(LIBS.jsqr);
+  const canvas = document.createElement('canvas');
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  return async (src) => {
+    const w = src.videoWidth || src.width, h = src.videoHeight || src.height;
+    if (!w || !h) return null;
+    const scale = Math.min(1, 1000 / Math.max(w, h));
+    canvas.width = Math.round(w * scale);
+    canvas.height = Math.round(h * scale);
+    ctx.drawImage(src, 0, 0, canvas.width, canvas.height);
+    const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    return jsQR(img.data, img.width, img.height, { inversionAttempts: 'attemptBoth' })?.data || null;
+  };
+}
+
+function qrBox(inner) {
+  return `<div class="mx-auto aspect-square w-full max-w-[300px] overflow-hidden rounded-2xl border border-zinc-200/70 bg-white p-2 dark:border-zinc-800/80" data-qr>${inner}</div>`;
+}
+const qrLoading = `<div class="muted flex h-full items-center justify-center text-[13px]">Making code…</div>`;
+const qrFailed = (err) => `<div class="flex h-full flex-col items-center justify-center gap-1 p-4 text-center text-[13px] text-zinc-600">${icon('wifi', 'h-5 w-5 text-zinc-400')}<span>${esc(err?.message || 'The code could not be made.')}</span></div>`;
+
+function personBubble(name, size = 'h-10 w-10 text-[13px]') {
+  return `<span class="ico ${size} shrink-0 bg-indigo-500/10 font-semibold text-indigo-600 dark:text-indigo-300" aria-hidden="true">${esc(initials(name))}</span>`;
+}
+
+/* ---------- Home: People ---------- */
+const PEOPLE_ON_HOME = 5;
+
+function personRow(c, bal = loanBalance(c.id)) {
+  return `<button type="button" class="row" data-action="person-open" data-id="${esc(c.id)}">
+    ${personBubble(c.name)}
+    <span class="min-w-0 flex-1"><span class="block truncate text-[15px] font-medium">${esc(c.name)}</span>
+      <span class="muted block truncate text-[12.5px]">${loanStatusHtml(bal)}</span></span>
+    ${icon('chevronRight', 'h-4 w-4 shrink-0 text-zinc-400')}
+  </button>`;
+}
+
+function peopleCard() {
+  const list = state.contacts;
+  const head = sectionHead('People', `<div class="-mr-2 flex">
+      <button type="button" class="btn btn-ghost btn-sm" data-action="my-code">${icon('qr', 'h-4 w-4')}My code</button>
+      <button type="button" class="btn btn-ghost btn-sm" data-action="scan">${icon('scan', 'h-4 w-4')}Scan</button></div>`);
+  if (!list.length) {
+    return `${head}<div class="card flex items-center gap-3 p-4">
+      <span class="ico h-10 w-10 shrink-0 bg-indigo-500/10 text-indigo-600 dark:text-indigo-300">${icon('handshake', 'h-[18px] w-[18px]')}</span>
+      <p class="muted min-w-0 flex-1 text-[13px] leading-relaxed">Gave someone money? Scan their Pitaka code to record it on both phones. Show yours to receive.</p>
+    </div>`;
+  }
+  const balances = loanBalances();
+  let owed = 0, owe = 0;
+  for (const c of list) { const b = balances.get(c.id) || 0; if (b > 0) owed += b; else owe -= b; }
+  const summary = owed || owe ? `<div class="grid grid-cols-2 gap-2 px-1.5 pb-1.5 pt-1.5">
+      <div class="card-inset px-3 py-2"><div class="muted text-[12px] font-medium">Owed to you</div><div class="truncate text-[14px] font-semibold ${owed ? 'text-emerald-600 dark:text-emerald-400' : ''}">${money(owed, { compact: true })}</div></div>
+      <div class="card-inset px-3 py-2"><div class="muted text-[12px] font-medium">You owe</div><div class="truncate text-[14px] font-semibold ${owe ? 'text-amber-600 dark:text-amber-400' : ''}">${money(owe, { compact: true })}</div></div>
+    </div>` : '';
+  const more = list.length > PEOPLE_ON_HOME
+    ? `<button type="button" class="row justify-center text-[13.5px] font-semibold text-indigo-600 dark:text-indigo-300" data-action="people-all">All ${list.length} people</button>` : '';
+  return `${head}<div class="card p-1.5">${summary}${list.slice(0, PEOPLE_ON_HOME).map((c) => personRow(c, balances.get(c.id) || 0)).join('')}${more}</div>`;
+}
+
+/** Wires person rows and transaction rows inside a sheet (the document listener only covers #view). */
+function bindSheetRows(el, layer) {
+  el.querySelectorAll('[data-action="person-open"]').forEach((b) => b.onclick = () => { const c = contactOf(b.dataset.id); layer.close(); if (c) setTimeout(() => openPersonDetail(c), 60); });
+  el.querySelectorAll('[data-action="tx-open"]').forEach((b) => b.onclick = () => { const t = findBy(state.transactions, b.dataset.id); layer.close(); if (t) setTimeout(() => openTransactionDetail(t), 60); });
+}
+
+function openPeopleList() {
+  openSheet({
+    title: 'People',
+    body: `<div class="-mx-1.5 pb-4">${(() => { const b = loanBalances(); return state.contacts.map((c) => personRow(c, b.get(c.id) || 0)).join(''); })()}</div>`,
+    mount: bindSheetRows,
+  });
+}
+
+function openPersonDetail(c) {
+  const bal = loanBalance(c.id);
+  const txs = state.transactions.filter((t) => t.peerId === c.id);
+  openSheet({
+    title: c.name,
+    body: `
+      <div class="flex items-center gap-3">${personBubble(c.name, 'h-12 w-12 text-[15px]')}
+        <div class="min-w-0 flex-1"><div class="truncate text-[16px] font-semibold">${esc(c.name)}</div>
+          <div class="muted truncate text-[12.5px]">${c.accountId ? `Receives into ${esc(c.accountName || 'their account')}` : 'Scan their code to send to them'}</div></div>
+        <button type="button" class="icon-btn -mr-2" data-rename aria-label="Rename ${esc(c.name)}">${icon('pencil', 'h-4 w-4')}</button></div>
+      <div class="card-inset mt-4 px-4 py-3">
+        <div class="muted text-[12px] font-medium">Loans</div>
+        <div class="mt-0.5 text-[17px] font-semibold">${loanStatusHtml(bal)}</div>
+        <div class="muted mt-1 text-[12px] leading-relaxed">Loans and repayments are not counted as spending or income.</div>
+      </div>
+      <div class="mt-4 grid grid-cols-2 gap-2">
+        ${c.accountId
+          ? `<button type="button" class="btn btn-primary col-span-2 min-w-0" data-send>${icon('send', 'h-4 w-4 shrink-0')}<span class="min-w-0 truncate">Send to ${esc(c.name)}</span></button>`
+          : `<button type="button" class="btn btn-primary col-span-2" data-scan>${icon('scan', 'h-4 w-4')}Scan their code</button>`}
+      </div>
+      <div class="mt-5"><span class="label">History</span>
+        ${txs.length ? `<div class="-mx-1.5">${txs.slice(0, 50).map((t) => txRow(t, { showDate: true })).join('')}</div>` : `<p class="muted py-2 text-[13px]">Nothing recorded with ${esc(c.name)} yet.</p>`}
+      </div>
+      <button type="button" class="btn btn-ghost mb-2 mt-4 w-full text-rose-600 dark:text-rose-400" data-remove>${icon('trash', 'h-4 w-4')}Remove contact</button>`,
+    mount(el, layer) {
+      bindSheetRows(el, layer);
+      el.querySelector('[data-send]')?.addEventListener('click', () => { layer.close(); setTimeout(() => startSend(c), 60); });
+      el.querySelector('[data-scan]')?.addEventListener('click', () => { layer.close(); setTimeout(openScanner, 60); });
+      el.querySelector('[data-rename]').onclick = () => { layer.close(); setTimeout(() => openRenameContact(c), 60); };
+      el.querySelector('[data-remove]').onclick = async () => {
+        const ok = await confirmSheet({ title: `Remove ${c.name}?`, message: `The saved contact is removed from this phone. Transactions with ${esc(c.name)} stay in your history.${bal ? ` ${bal > 0 ? `${esc(c.name)} still owes you ${money(bal)}` : `You still owe ${esc(c.name)} ${money(-bal)}`}, and that balance will no longer show in People.` : ''}`, confirmLabel: 'Remove contact' });
+        if (!ok) return;
+        try {
+          await FinanceDB.delete('contacts', c.id);
+          await loadState();
+          layer.close();
+          render();
+          toast(`${c.name} removed`);
+        } catch (err) { reportError(err, 'Not removed'); }
+      };
+    },
+  });
+}
+
+function openRenameContact(c) {
+  openSheet({
+    title: 'Rename contact',
+    focus: '#contact-name',
+    body: `<form id="contact-form" novalidate autocomplete="off">
+      <label><span class="label">Name on this phone</span><input id="contact-name" class="field" maxlength="40" value="${esc(c.name)}" /></label>
+      <button type="submit" class="btn btn-primary mb-2 mt-5 w-full">Save</button></form>`,
+    mount(el, layer) {
+      el.querySelector('#contact-form').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const name = cleanText(el.querySelector('#contact-name').value, 40);
+        if (!name) return;
+        try {
+          await FinanceDB.put('contacts', { ...c, name, renamed: true, updatedAt: c.updatedAt });
+          await loadState();
+          layer.close();
+          render();
+          toast('Contact renamed', { tone: 'success' });
+        } catch (err) { reportError(err, 'Not saved'); }
+      });
+    },
+  });
+}
+
+/** Merge what a code says about a person into their saved contact (a name the user chose wins). */
+function mergedContact({ peerId, name, accountId, accountName, currency }) {
+  const now = new Date().toISOString();
+  const prev = contactOf(peerId);
+  return {
+    ...(prev || { id: peerId, createdAt: now }),
+    name: prev?.renamed ? prev.name : name,
+    ...(accountId ? { accountId, accountName: accountName || 'their account' } : {}),
+    ...(currency ? { currency } : {}),
+    updatedAt: now,
+  };
+}
+
+/* ---------- My code ---------- */
+function needAccount() {
+  if (state.accounts.length) return false;
+  toast('Add an account first.', { tone: 'warn' });
+  openAccountForm();
+  return true;
+}
+
+/** Name (and, if needed, receiving account) for this phone. Calls then(profile) after saving. */
+function openProfileForm({ needAccount: wantAccount = true, then } = {}) {
+  const p = myProfile() || {};
+  const accountId = state.acc.has(p.receiveAccountId) ? p.receiveAccountId : (liquidAccounts()[0] || state.accounts[0])?.id;
+  openSheet({
+    title: wantAccount ? 'Your receive code' : 'Your name',
+    focus: p.name ? null : '#profile-name',
+    body: `<form id="profile-form" novalidate autocomplete="off">
+      <label><span class="label">Your name</span><input id="profile-name" class="field" maxlength="40" placeholder="How others will see you" value="${esc(p.name || '')}" /></label>
+      ${wantAccount ? `<label class="mt-4 block"><span class="label">Receive into</span><select id="profile-account" class="field">${accountOptions(accountId)}</select></label>` : ''}
+      <p class="muted mt-3 text-[12.5px] leading-relaxed">${wantAccount ? 'Your code holds your name and this account’s name, nothing else. No balances.' : 'Shown to the person you send to, on their receipt.'}</p>
+      <p id="profile-error" class="mt-3 hidden text-[13px] font-medium text-rose-600 dark:text-rose-400"></p>
+      <button type="submit" class="btn btn-primary mb-2 mt-5 w-full">${wantAccount ? 'Show my code' : 'Continue'}</button></form>`,
+    mount(el, layer) {
+      el.querySelector('#profile-form').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const name = cleanText(el.querySelector('#profile-name').value, 40);
+        const err = el.querySelector('#profile-error');
+        if (!name) { err.textContent = 'Add your name so the other person knows who it is.'; err.classList.remove('hidden'); return; }
+        const patch = { name };
+        if (wantAccount) patch.receiveAccountId = el.querySelector('#profile-account').value;
+        try {
+          const prof = await saveProfile(patch);
+          layer.close();
+          setTimeout(() => then?.(prof), 60);
+        } catch (er) { reportError(er, 'Not saved'); }
+      });
+    },
+  });
+}
+
+function openMyCode() {
+  if (needAccount()) return;
+  const p = myProfile();
+  if (!p?.name || !state.acc.has(p.receiveAccountId)) { openProfileForm({ then: openMyCode }); return; }
+  openSheet({
+    title: 'My code',
+    body: `
+      ${qrBox(qrLoading)}
+      <div class="mt-4 text-center"><div class="text-[17px] font-semibold tracking-tight">${esc(p.name)}</div>
+        <div class="muted mt-0.5 text-[13px]">Receives into ${esc(accName(p.receiveAccountId))}</div></div>
+      <p class="muted mx-auto mt-3 max-w-[32ch] text-center text-[12.5px] leading-relaxed">Someone with Pitaka scans this to send to you. Afterwards, scan the receipt they show you.</p>
+      <div class="mb-2 mt-5 grid grid-cols-2 gap-2">
+        <button type="button" class="btn btn-secondary" data-edit>${icon('pencil', 'h-4 w-4')}Change</button>
+        <button type="button" class="btn btn-primary" data-scan>${icon('scan', 'h-4 w-4')}Scan receipt</button></div>`,
+    mount(el, layer) {
+      const box = el.querySelector('[data-qr]');
+      qrSvg(payCode(p), `Receive code for ${p.name}`).then((svg) => { box.innerHTML = svg; }, (err) => { box.innerHTML = qrFailed(err); });
+      el.querySelector('[data-edit]').onclick = () => { layer.close(); setTimeout(() => openProfileForm({ then: openMyCode }), 60); };
+      el.querySelector('[data-scan]').onclick = () => { layer.close(); setTimeout(openScanner, 60); };
+    },
+  });
+}
+
+/* ---------- Scanner ---------- */
+function openScanner() {
+  let stream = null, timer = null, stopped = false, busy = false, lastHint = 0, picking = false;
+  const stop = () => {
+    stopped = true;
+    clearTimeout(timer);
+    stream?.getTracks().forEach((tr) => tr.stop());
+    stream = null;
+    document.removeEventListener('visibilitychange', onHide);
+  };
+  let layerRef = null;
+  const onHide = () => { if (document.visibilityState === 'hidden' && !picking) layerRef?.close(); };
+  openSheet({
+    title: 'Scan a code',
+    body: `
+      <div class="relative mx-auto aspect-square w-full max-w-[320px] overflow-hidden rounded-2xl bg-zinc-950">
+        <video id="scan-video" class="h-full w-full object-cover" playsinline muted aria-label="Camera preview"></video>
+        <div class="pointer-events-none absolute inset-10 rounded-2xl border-2 border-white/70"></div>
+        <div id="scan-msg" class="absolute inset-0 hidden flex-col items-center justify-center gap-2 bg-zinc-950 p-6 text-center text-[13.5px] leading-relaxed text-zinc-200"></div>
+      </div>
+      <p id="scan-hint" class="muted mt-3 min-h-[2.5em] text-center text-[13px] leading-relaxed" aria-live="polite">Point at someone’s receive code, or at the receipt they show you.</p>
+      <div class="mb-2 mt-3 grid grid-cols-2 gap-2">
+        <button type="button" class="btn btn-secondary" data-photo>${icon('image', 'h-4 w-4')}Scan a photo</button>
+        <button type="button" class="btn btn-secondary" data-mine>${icon('qr', 'h-4 w-4')}My code</button></div>`,
+    onClose: stop,
+    mount(el, layer) {
+      layerRef = layer;
+      document.addEventListener('visibilitychange', onHide);
+      const video = el.querySelector('#scan-video');
+      const msg = el.querySelector('#scan-msg');
+      const hint = el.querySelector('#scan-hint');
+      const showMsg = (html) => { msg.innerHTML = html; msg.classList.remove('hidden'); msg.classList.add('flex'); };
+      const setHint = (text, tone = '') => { hint.textContent = text; hint.className = `mt-3 min-h-[2.5em] text-center text-[13px] leading-relaxed ${tone || 'muted'}`; };
+
+      /** True when the text was a usable code and the scanner is closing. */
+      const handle = (text) => {
+        if (!text || stopped) return false;
+        const parsed = parseCode(text);
+        if (!parsed || parsed.error) {
+          if (Date.now() - lastHint > 1500) { lastHint = Date.now(); setHint(parsed?.error || 'That is not a Pitaka code.', 'text-amber-600 dark:text-amber-400'); }
+          return false;
+        }
+        if (navigator.vibrate) navigator.vibrate(30);
+        layer.close();
+        setTimeout(() => handleCode(parsed), 60);
+        return true;
+      };
+
+      let decode = null;
+      const ready = qrDecoder().then((fn) => { decode = fn; }, (err) => { setHint(err.message, 'text-rose-600 dark:text-rose-400'); throw err; });
+      ready.catch(() => {}); // reported in the hint; the photo path awaits it again
+
+      const tick = async () => {
+        if (stopped) return;
+        if (decode && !busy && video.readyState >= 2) {
+          busy = true;
+          try { if (handle(await decode(video))) return; } catch (_) { /* a bad frame; keep going */ }
+          busy = false;
+        }
+        timer = setTimeout(tick, 180);
+      };
+
+      (async () => {
+        if (!navigator.mediaDevices?.getUserMedia) { showMsg(`${icon('camera', 'h-6 w-6 text-zinc-400')}<span>The camera is not available here. Scan a photo of the code instead.</span>`); return; }
+        try {
+          const s = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' } }, audio: false });
+          if (stopped) { s.getTracks().forEach((tr) => tr.stop()); return; }
+          stream = s;
+          video.srcObject = s;
+          await video.play();
+          tick();
+        } catch (err) {
+          if (stopped) return;
+          const denied = err?.name === 'NotAllowedError' || err?.name === 'SecurityError';
+          showMsg(`${icon('camera', 'h-6 w-6 text-zinc-400')}<span>${denied ? 'Camera access was declined. Allow it in the browser’s site settings, or scan a photo of the code.' : 'The camera could not start. Scan a photo of the code instead.'}</span>`);
+        }
+      })();
+
+      el.querySelector('[data-mine]').onclick = () => { layer.close(); setTimeout(openMyCode, 60); };
+      el.querySelector('[data-photo]').onclick = async () => {
+        picking = true;
+        const file = await pickImage(false);
+        picking = false;
+        if (!file || stopped) return;
+        setHint('Reading the photo…');
+        try {
+          await ready;
+          const bmp = await createImageBitmap(file);
+          const text = await decode(bmp);
+          bmp.close?.();
+          if (!text) { setHint('No code found in that photo. Try one where the code fills more of the picture.', 'text-amber-600 dark:text-amber-400'); return; }
+          lastHint = 0;
+          handle(text);
+        } catch (err) { setHint(err?.message || 'That photo could not be read.', 'text-rose-600 dark:text-rose-400'); }
+      };
+    },
+  });
+}
+
+async function handleCode(code) {
+  if (code.kind === 'pay') {
+    const me = myProfile();
+    if (me && code.peerId === me.peerId) { toast('That is your own code.', { tone: 'warn' }); return; }
+    startSend(mergedContact(code), code.currency);
+    return;
+  }
+  // Receipt
+  const me = myProfile();
+  if (me && code.fromPeerId === me.peerId) { toast('That is your own receipt. Show it to the person you sent to.', { tone: 'warn', duration: 6000 }); return; }
+  if (!me || code.toPeerId !== me.peerId) {
+    toast('This receipt is for someone else’s Pitaka.', { tone: 'warn', duration: 6000 });
+    return;
+  }
+  const dup = state.transactions.find((t) => t.p2pId === code.id && t.p2pDir === 'in');
+  if (dup) { toast('Already recorded on this phone.', { action: 'View', onAction: () => openTransactionDetail(dup) }); return; }
+  if (needAccount()) return;
+  openPeerForm({ mode: 'receive', receipt: code });
+}
+
+function startSend(contact, currency) {
+  if (needAccount()) return;
+  if (!myProfile()?.name) { openProfileForm({ needAccount: false, then: () => openPeerForm({ mode: 'send', contact, currency }) }); return; }
+  openPeerForm({ mode: 'send', contact, currency });
+}
+
+/* ---------- Send, receive and edit form ---------- */
+function openPeerForm({ mode, contact = null, receipt = null, existing = null, currency = '' }) {
+  const dir = mode === 'send' ? 'out' : mode === 'receive' ? 'in' : existing.p2pDir;
+  const me = myProfile();
+  const firstLiquid = (liquidAccounts()[0] || state.accounts[0])?.id;
+  let f, person;
+  if (mode === 'send') {
+    person = { name: contact.name, sub: `Receives into ${contact.accountName || 'their account'}` };
+    f = { kind: 'gift', amount: '', accountId: firstLiquid, categoryId: P2P_CATEGORY.out, note: '', day: todayYmd() };
+    currency = currency || contact.currency || '';
+  } else if (mode === 'receive') {
+    const known = contactOf(receipt.fromPeerId);
+    person = { name: mergedContact({ peerId: receipt.fromPeerId, name: receipt.fromName }).name, sub: 'Sent this to you' };
+    const into = [receipt.toAccountId, me?.receiveAccountId].find((id) => id && state.acc.has(id)) || firstLiquid;
+    f = { kind: receipt.mode, amount: String(receipt.amount), accountId: into, categoryId: P2P_CATEGORY.in, note: receipt.note, day: ymd(receipt.date) };
+    currency = receipt.currency;
+  } else {
+    person = { name: peerNameOf(existing), sub: dir === 'in' ? 'Sent this to you' : 'You sent this' };
+    f = { kind: existing.type === 'loan' ? 'loan' : 'gift', amount: String(existing.amount), accountId: existing.accountId, categoryId: existing.categoryId, note: existing.note || '', day: txDay(existing) };
+  }
+  const mismatch = currency && currency !== state.settings.currency;
+  const bal = loanBalance(mode === 'receive' ? receipt.fromPeerId : mode === 'send' ? contact.id : existing.peerId);
+
+  openSheet({
+    title: mode === 'send' ? `Send to ${contact.name}` : mode === 'receive' ? 'Record what you received' : 'Edit',
+    focus: mode === 'send' ? '#p2p-amount' : null,
+    body: `<form id="p2p-form" novalidate autocomplete="off"><div id="p2p-body"></div></form>`,
+    mount(el, layer) {
+      const host = el.querySelector('#p2p-body');
+      const valid = () => {
+        const amt = parseAmount(f.amount);
+        if (!(amt > 0) || amt > P2P_MAX_AMOUNT || !state.acc.has(f.accountId)) return false;
+        return f.kind === 'loan' || !!f.categoryId;
+      };
+      const refresh = () => { el.querySelector('#p2p-save').disabled = !valid(); };
+
+      const draw = () => {
+        const catType = dir === 'in' ? 'income' : 'expense';
+        const cats = state.categories.filter((c) => c.type === catType);
+        const p2pCat = DEFAULT_CATEGORIES.find((c) => c.id === P2P_CATEGORY[dir]);
+        if (!cats.some((c) => c.id === p2pCat.id)) cats.unshift(p2pCat); // created on save if it was removed
+        const kindHelp = f.kind === 'loan'
+          ? `Not counted as ${dir === 'in' ? 'income' : 'spending'}. Pitaka keeps a running balance with ${esc(person.name)}. Now: ${loanStatusHtml(bal)}.`
+          : `Counted as ${dir === 'in' ? 'income' : 'spending'} in the category below.`;
+        host.innerHTML = `
+          <div class="flex items-center gap-3">${personBubble(person.name)}
+            <div class="min-w-0 flex-1"><div class="truncate text-[15px] font-semibold">${esc(person.name)}</div><div class="muted truncate text-[12.5px]">${esc(person.sub)}</div></div></div>
+          ${mismatch ? `<p class="mt-3 rounded-xl bg-amber-500/10 px-3 py-2 text-[12.5px] leading-relaxed text-amber-700 dark:text-amber-400">${esc(person.name)}’s app uses ${esc(currency)} and yours uses ${esc(state.settings.currency)}. Amounts are not converted.</p>` : ''}
+          ${mode === 'send'
+            ? `<label class="mt-5 block" for="p2p-amount"><span class="label">Amount</span>
+                <span class="flex items-baseline gap-1.5 border-b border-zinc-200/70 pb-2 focus-within:border-indigo-500 dark:border-zinc-800/80">
+                  <span class="text-[26px] font-semibold text-zinc-400">${esc(state.settings.currency)}</span>
+                  <input id="p2p-amount" class="w-full min-w-0 bg-transparent text-[40px] font-semibold leading-none tracking-tight outline-none placeholder:text-zinc-300 dark:placeholder:text-zinc-700" inputmode="decimal" placeholder="0.00" value="${esc(f.amount)}" enterkeyhint="done" />
+                </span></label>
+              <div class="mt-5"><span class="label">What is it?</span>${seg('p2p-kind', [['gift', 'Gift or payment'], ['loan', 'Loan or repayment']], f.kind)}</div>`
+            : `<div class="mt-5"><span class="label">Amount</span><div class="text-[34px] font-semibold tracking-tight">${money(parseAmount(f.amount))}</div>
+                <div class="mt-1"><span class="badge ${f.kind === 'loan' ? 'badge-accent' : 'badge-neutral'}">${f.kind === 'loan' ? 'Loan or repayment' : 'Gift or payment'}</span></div></div>`}
+          <p class="muted mt-2 text-[12.5px] leading-relaxed">${kindHelp}</p>
+          <label class="mt-5 block"><span class="label">${dir === 'in' ? 'Received into' : 'Paid from'}</span><select class="field" id="p2p-account">${accountOptions(f.accountId)}</select></label>
+          ${f.kind === 'gift' ? `<div class="mt-5"><span class="label">Category</span>
+            <div class="flex flex-wrap gap-2" role="radiogroup" aria-label="Category">
+              ${cats.map((c) => `<button type="button" class="chip pl-2 ${f.categoryId === c.id ? 'chip-on' : ''}" data-cat="${c.id}" role="radio" aria-checked="${f.categoryId === c.id}">
+                <span class="flex h-6 w-6 items-center justify-center rounded-full" style="background:${f.categoryId === c.id ? 'rgba(255,255,255,0.2)' : hexA(c.color, 0.14)};color:${f.categoryId === c.id ? '#fff' : c.color}">${icon(c.icon, 'h-3.5 w-3.5')}</span>${esc(c.name)}</button>`).join('')}
+            </div></div>` : ''}
+          <div class="mt-5 grid grid-cols-2 gap-3">
+            <label><span class="label">Date</span><input type="date" class="field" id="p2p-date" value="${esc(f.day)}" /></label>
+            <label><span class="label">Note</span><input class="field" id="p2p-note" maxlength="120" placeholder="${mode === 'send' ? 'They see it too' : 'Optional'}" value="${esc(f.note || '')}" /></label>
+          </div>
+          ${mode === 'send' ? `<p class="muted mt-4 text-[12.5px] leading-relaxed">This records it in Pitaka only. Send the money itself by cash, GCash, Maya or your bank.</p>` : ''}
+          <button type="submit" class="btn btn-primary mb-2 mt-5 w-full" id="p2p-save">${mode === 'send' ? 'Save and show receipt' : mode === 'receive' ? 'Record it' : 'Save changes'}</button>`;
+        bind();
+        refresh();
+      };
+
+      const bind = () => {
+        const amt = host.querySelector('#p2p-amount');
+        if (amt) amt.oninput = () => {
+          let v = amt.value.replace(/[^0-9.]/g, '');
+          const parts = v.split('.');
+          if (parts.length > 2) v = parts[0] + '.' + parts.slice(1).join('');
+          const [i, d] = v.split('.');
+          v = d !== undefined ? `${i.slice(0, 10)}.${d.slice(0, 2)}` : i.slice(0, 10);
+          if (v !== amt.value) amt.value = v;
+          f.amount = v;
+          refresh();
+        };
+        host.querySelectorAll('[data-seg="p2p-kind"]').forEach((b) => b.onclick = () => {
+          if (f.kind === b.dataset.value) return;
+          f.kind = b.dataset.value;
+          if (f.kind === 'gift' && !f.categoryId) f.categoryId = P2P_CATEGORY[dir];
+          draw();
+        });
+        host.querySelectorAll('[data-cat]').forEach((b) => b.onclick = () => { f.categoryId = b.dataset.cat; draw(); });
+        host.querySelector('#p2p-account').onchange = (e) => { f.accountId = e.target.value; refresh(); };
+        host.querySelector('#p2p-date').onchange = (e) => { f.day = e.target.value || todayYmd(); };
+        host.querySelector('#p2p-note').oninput = (e) => { f.note = e.target.value; };
+      };
+
+      el.querySelector('#p2p-form').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        if (!valid()) return;
+        const btn = el.querySelector('#p2p-save');
+        btn.disabled = true;
+        const now = new Date().toISOString();
+        const loan = f.kind === 'loan';
+        const categoryId = loan ? null : f.categoryId;
+        const category = categoryId && !state.cat.has(categoryId) ? DEFAULT_CATEGORIES.find((c) => c.id === categoryId) : null;
+        const date = existing && txDay(existing) === f.day ? existing.date
+          : mode === 'receive' && f.day === ymd(receipt.date) ? receipt.date.toISOString() : isoFromYmd(f.day);
+        try {
+          if (mode === 'edit') {
+            const t = { ...existing, accountId: f.accountId, categoryId, note: cleanText(f.note, 120), date, updatedAt: now };
+            await saveTransaction(t, existing, { category });
+            layer.close();
+            render();
+            toast('Transaction updated', { tone: 'success' });
+            return;
+          }
+          if (mode === 'receive' && state.transactions.some((t) => t.p2pId === receipt.id && t.p2pDir === 'in')) {
+            layer.close();
+            toast('Already recorded on this phone.');
+            return;
+          }
+          const c = mode === 'send'
+            ? { ...contact, updatedAt: now }
+            : mergedContact({ peerId: receipt.fromPeerId, name: receipt.fromName, accountId: receipt.fromAccountId, accountName: receipt.fromAccountName, currency: receipt.currency });
+          const t = {
+            id: uid(), type: loan ? 'loan' : dir === 'in' ? 'income' : 'expense', amount: parseAmount(f.amount), categoryId,
+            accountId: f.accountId, toAccountId: null, date, note: cleanText(f.note, 120), splits: [], receiptImage: null, recurringId: null,
+            peerId: c.id, peerName: c.name, p2pId: mode === 'send' ? uid() : receipt.id, p2pDir: dir,
+            ...(mode === 'send' ? { peerAccountId: contact.accountId || null } : {}),
+            createdAt: now, updatedAt: now,
+          };
+          await saveTransaction(t, null, { contact: c, category });
+          layer.close();
+          render();
+          if (mode === 'send') setTimeout(() => openReceiptSheet(t, { fresh: true }), 60);
+          else toast(`Recorded ${money(t.amount)} from ${c.name}`, { tone: 'success', action: 'Undo', onAction: async () => { await deleteTransaction(t); render(); toast('Removed'); } });
+        } catch (err) { btn.disabled = false; reportError(err, 'Not saved'); }
+      });
+
+      draw();
+    },
+  });
+}
+
+function openReceiptSheet(t, { fresh = false } = {}) {
+  if (!myProfile()?.peerId || !myProfile()?.name) { openProfileForm({ needAccount: false, then: () => openReceiptSheet(t, { fresh }) }); return; }
+  const name = contactOf(t.peerId)?.name || t.peerName || 'them';
+  openSheet({
+    title: fresh ? 'Saved. Now show the receipt' : 'Receipt',
+    body: `
+      ${qrBox(qrLoading)}
+      <div class="mt-4 text-center"><div class="text-[26px] font-semibold tracking-tight">${money(t.amount)}</div>
+        <div class="muted mt-0.5 text-[13px]">${t.type === 'loan' ? 'Loan or repayment' : 'Gift or payment'} to ${esc(name)}</div></div>
+      <p class="muted mx-auto mt-3 max-w-[34ch] text-center text-[12.5px] leading-relaxed">Ask ${esc(name)} to open Pitaka, tap Scan and point it here. Their app records it as received. You can show this again from the transaction.</p>
+      <button type="button" class="btn btn-primary mb-2 mt-5 w-full" data-dismiss>Done</button>`,
+    mount(el) {
+      const box = el.querySelector('[data-qr]');
+      qrSvg(receiptCode(t), `Receipt for ${name}`).then((svg) => { box.innerHTML = svg; }, (err) => { box.innerHTML = qrFailed(err); });
+    },
+  });
 }
 
 /* =====================================================================
@@ -2838,6 +3529,10 @@ document.addEventListener('click', async (e) => {
     case 'template-new': openTemplateForm(); break;
     case 'templates-manage': openTemplatesManager(); break;
     case 'categories-manage': openCategoriesManager(); break;
+    case 'my-code': openMyCode(); break;
+    case 'scan': openScanner(); break;
+    case 'people-all': openPeopleList(); break;
+    case 'person-open': { const c = contactOf(id); if (c) openPersonDetail(c); break; }
     case 'recurring-new': openRecurringForm(); break;
     case 'recurring-open': { const r = findBy(state.recurring, id); if (r) openRecurringForm(r); break; }
     case 'recurring-log': { const r = findBy(state.recurring, id); if (r) logRecurringNow(r); break; }
@@ -2887,6 +3582,11 @@ async function boot() {
     }
   } catch (err) {
     console.error(err);
+    if (err?.name === 'VersionError') {
+      $('#view').innerHTML = `<div class="card mt-2">${emptyState({ art: 'wallet', title: 'Pitaka was updated', text: 'Your data was saved by a newer version. Reload to open it.', actions: `<button type="button" class="btn btn-primary" data-reload>Reload</button>` })}</div>`;
+      $('#view [data-reload]').addEventListener('click', () => location.reload());
+      return;
+    }
     $('#view').innerHTML = `<div class="card mt-2">${emptyState({ art: 'wallet', title: 'Storage is unavailable', text: esc(err.message || 'This browser blocked local storage. Private browsing can do this.') })}</div>`;
     return;
   }
@@ -2904,6 +3604,12 @@ async function boot() {
 }
 
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+  // A new service worker activates itself; offer a reload so the new version runs now.
+  const hadController = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadController) return; // first install, nothing to update
+    toast('A new version of Pitaka is ready.', { action: 'Reload', onAction: () => location.reload(), duration: 12000 });
+  });
   window.addEventListener('load', () => {
     navigator.serviceWorker.register('./sw.js').catch((err) => console.warn('Service worker not registered:', err));
   });

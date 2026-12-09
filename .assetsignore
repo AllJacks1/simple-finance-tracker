@@ -1,0 +1,9 @@
+# Repo files that are not part of the app and must not be served by the Worker.
+.git
+.claude
+.impeccable
+.wrangler
+node_modules
+PRODUCT.md
+wrangler.jsonc
+.assetsignore

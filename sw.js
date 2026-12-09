@@ -1,5 +1,5 @@
 /* Pitaka service worker: precache on install, stale-while-revalidate at runtime. */
-const VERSION = 'pitaka-v4';
+const VERSION = 'pitaka-v5';
 const CACHE = `pitaka-cache-${VERSION}`;
 
 const CORE = ['./', './index.html', './manifest.json'];
@@ -122,6 +122,34 @@ function nextDayOfMonth(day, from) {
   if (d < f) { m += 1; if (m > 11) { m = 0; y += 1; } d = new Date(y, m, Math.min(day, daysIn(y, m))); }
   return d;
 }
+const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+
+/**
+ * What a card wants paid now: its balance minus installment principal not billed yet.
+ * Mirrors cardDueNow() in index.html. Months whose date passed since the app last ran
+ * count as billed here, with their interest added, so a stale database does not hide them.
+ */
+function cardDueNow(a, now) {
+  const today = dayStart(now);
+  let due = Number(a.balance) || 0;
+  for (const p of Array.isArray(a.installments) ? a.installments : []) {
+    if (p.status !== 'active' || !(p.months >= 1) || !(p.principal > 0) || !p.firstBillDate) continue;
+    const first = parseYmdStr(p.firstBillDate);
+    const anchor = first.getDate();
+    const dateOf = (i) => { const y = first.getFullYear(), m = first.getMonth() + i; return new Date(y, m, Math.min(anchor, daysIn(y, m))); };
+    const logged = Math.min(Math.max(p.billed || 0, 0), p.months);
+    let billed = logged;
+    while (billed < p.months && dateOf(billed) <= today) billed++;
+    // Whole centavos each month, leftover on the last month: the same split as instSchedule() in index.html.
+    const floorEach = (total) => Math.floor(Math.round(total * 100) / p.months) / 100;
+    const v = Number(p.interestValue) || 0;
+    const interestEach = p.interestMode === 'rate' ? round2((p.principal * v) / 100) : p.interestMode === 'total' ? floorEach(v) : round2(v);
+    const totalInterest = p.interestMode === 'total' ? round2(v) : round2(interestEach * p.months);
+    for (let i = logged; i < billed; i++) due += i === p.months - 1 ? round2(totalInterest - interestEach * (p.months - 1)) : interestEach;
+    if (billed < p.months) due -= p.principal - floorEach(p.principal) * billed;
+  }
+  return round2(Math.max(0, due));
+}
 const amountFormat = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
 /** Read the stores the reminder needs. Never creates or upgrades the database. */
@@ -161,12 +189,14 @@ function dueItems(data, now) {
     if (n <= REMINDER_WINDOW_DAYS) items.push({ name: r.title, amount: r.amount, n });
   }
   for (const a of data.accounts) {
-    if (a.type !== 'credit_card' || !a.dueDay || !(a.balance > 0)) continue;
+    if (a.type !== 'credit_card' || !a.dueDay) continue;
+    const due = cardDueNow(a, now);
+    if (!(due > 0)) continue;
     const hasPayment = data.recurring.some((r) => r.type === 'transfer' && r.toAccountId === a.id && r.nextDueDate
       && daysBetween(now, parseYmdStr(r.nextDueDate)) <= REMINDER_WINDOW_DAYS);
     if (hasPayment) continue;
     const n = daysBetween(now, nextDayOfMonth(a.dueDay, now));
-    if (n <= REMINDER_WINDOW_DAYS) items.push({ name: `${a.name} payment`, amount: a.balance, n });
+    if (n <= REMINDER_WINDOW_DAYS) items.push({ name: `${a.name} payment`, amount: due, n });
   }
   return items.sort((x, y) => x.n - y.n);
 }

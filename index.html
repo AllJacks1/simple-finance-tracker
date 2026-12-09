@@ -305,6 +305,7 @@ const ICONS = {
   bolt: '<path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/>',
   coins: '<circle cx="8" cy="8" r="6"/><path d="M18.09 10.37A6 6 0 1 1 10.34 18"/><path d="M7 6h1v4"/><path d="m16.71 13.88.7.71-2.82 2.82"/>',
   minus: '<path d="M5 12h14"/>',
+  percent: '<path d="M19 5 5 19"/><circle cx="6.5" cy="6.5" r="2.5"/><circle cx="17.5" cy="17.5" r="2.5"/>',
   handshake: '<path d="m11 17 2 2a1 1 0 1 0 3-3"/><path d="m14 14 2.5 2.5a1 1 0 1 0 3-3l-3.88-3.88a3 3 0 0 0-4.24 0l-.88.88a1 1 0 1 1-3-3l2.81-2.81a5.79 5.79 0 0 1 7.06-.87l.47.28a2 2 0 0 0 1.42.25L21 4"/><path d="m21 3 1 11h-2"/><path d="M3 3 2 14l6.5 6.5a1 1 0 1 0 3-3"/><path d="M3 4h8"/>',
   qr: '<rect width="5" height="5" x="3" y="3" rx="1"/><rect width="5" height="5" x="16" y="3" rx="1"/><rect width="5" height="5" x="3" y="16" rx="1"/><path d="M21 16h-3a2 2 0 0 0-2 2v3"/><path d="M21 21v.01"/><path d="M12 7v3a2 2 0 0 1-2 2H7"/><path d="M3 12h.01"/><path d="M12 3h.01"/><path d="M12 16v.01"/><path d="M16 12h1"/><path d="M21 12v.01"/><path d="M12 21v-1"/>',
   scan: '<path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><path d="M7 12h10"/>',
@@ -316,7 +317,7 @@ function icon(name, cls = 'h-5 w-5') {
 }
 
 const PALETTE = ['#6366F1', '#0EA5E9', '#14B8A6', '#10B981', '#84CC16', '#F59E0B', '#F97316', '#F43F5E', '#EC4899', '#A855F7', '#64748B', '#78716C'];
-const CATEGORY_ICONS = ['utensils', 'coffee', 'cart', 'car', 'zap', 'wifi', 'home', 'bag', 'heart', 'dumbbell', 'film', 'plane', 'book', 'gift', 'paw', 'repeat', 'tag', 'briefcase', 'laptop', 'coins', 'sparkles', 'dots'];
+const CATEGORY_ICONS = ['utensils', 'coffee', 'cart', 'car', 'zap', 'wifi', 'home', 'bag', 'heart', 'dumbbell', 'film', 'plane', 'book', 'gift', 'paw', 'repeat', 'tag', 'briefcase', 'laptop', 'coins', 'percent', 'sparkles', 'dots'];
 const ACCOUNT_TYPES = {
   cash: { label: 'Cash', icon: 'cash' },
   bank: { label: 'Bank', icon: 'bank' },
@@ -442,6 +443,7 @@ const DEFAULT_CATEGORIES = [
   { id: 'cat-entertainment', name: 'Entertainment', type: 'expense', color: '#A855F7', icon: 'film' },
   { id: 'cat-subscriptions', name: 'Subscriptions', type: 'expense', color: '#6366F1', icon: 'repeat' },
   { id: 'cat-p2p-sent', name: 'Sent to people', type: 'expense', color: '#14B8A6', icon: 'gift' },
+  { id: 'cat-interest', name: 'Interest & fees', type: 'expense', color: '#C026D3', icon: 'percent' },
   { id: 'cat-other', name: 'Other', type: 'expense', color: '#78716C', icon: 'dots' },
   { id: 'cat-salary', name: 'Salary', type: 'income', color: '#10B981', icon: 'briefcase' },
   { id: 'cat-freelance', name: 'Freelance', type: 'income', color: '#14B8A6', icon: 'laptop' },
@@ -654,6 +656,147 @@ async function processRecurring() {
 }
 
 /* =====================================================================
+   Card installments. Plans live on their card's own record (account.installments),
+   so a plan and the balance it changes are always written together.
+   The principal is already card debt: only interest and fees create transactions.
+   ===================================================================== */
+const INTEREST_CATEGORY = { id: 'cat-interest', name: 'Interest & fees', type: 'expense', color: '#C026D3', icon: 'percent' };
+const INST_MAX_MONTHS = 60;
+/** A plain amount as typed: digits with optional thousands commas and decimals. No signs or exponents. */
+const AMOUNT_RE = /^(\d{1,3}(,\d{3})+|\d+)(\.\d+)?$|^\.\d+$/;
+/** A real calendar date in a sensible range, as yyyy-mm-dd. */
+const plausibleYmd = (v) => /^\d{4}-\d{2}-\d{2}$/.test(v || '') && ymd(parseYmd(v)) === v && v >= '2000-01-01' && v <= '2100-12-31';
+const BILL_TIME = new Date(2000, 0, 1, 9, 0, 0);
+
+const cardPlans = (a) => (Array.isArray(a?.installments) ? a.installments : []);
+const activePlans = (a) => cardPlans(a).filter((p) => p.status === 'active');
+const findPlan = (id) => {
+  for (const a of cardAccounts()) { const p = cardPlans(a).find((x) => x.id === id); if (p) return { a, p }; }
+  return null;
+};
+
+/** Month-by-month principal and interest. Leftover centavos land on the last month. */
+function instSchedule(p) {
+  const months = p.months;
+  const value = Number(p.interestValue) || 0;
+  const floorEach = (total) => Math.floor(Math.round(total * 100) / months) / 100;
+  const each = {
+    principal: floorEach(p.principal),
+    interest: p.interestMode === 'rate' ? r2((p.principal * value) / 100) : p.interestMode === 'total' ? floorEach(value) : r2(value),
+  };
+  const totalInterest = p.interestMode === 'total' ? r2(value) : r2(each.interest * months);
+  const anchor = parseYmd(p.firstBillDate).getDate();
+  const rows = [];
+  let date = p.firstBillDate;
+  for (let n = 1; n <= months; n++) {
+    const last = n === months;
+    rows.push({
+      n, date,
+      principal: last ? r2(p.principal - each.principal * (months - 1)) : each.principal,
+      interest: last ? r2(totalInterest - each.interest * (months - 1)) : each.interest,
+    });
+    date = advanceDate(date, 'monthly', anchor);
+  }
+  return rows;
+}
+
+function instSummary(p) {
+  const rows = instSchedule(p);
+  const billed = clamp(p.billed || 0, 0, p.months);
+  const active = p.status === 'active';
+  const future = rows.slice(billed);
+  const totalInterest = r2(rows.reduce((s, r) => s + r.interest, 0));
+  return {
+    rows, billed, totalInterest,
+    monthly: r2(rows[0].principal + rows[0].interest),
+    next: active ? future[0] || null : null,
+    unbilledPrincipal: active ? r2(future.reduce((s, r) => s + r.principal, 0)) : 0,
+    leftToBill: active ? r2(future.reduce((s, r) => s + r.principal + r.interest, 0)) : 0,
+    totalCost: r2(p.principal + totalInterest + (p.processingFee || 0)),
+  };
+}
+
+/** Principal of active plans that the bank has not billed yet. */
+const unbilledPrincipal = (a) => r2(activePlans(a).reduce((s, p) => s + instSummary(p).unbilledPrincipal, 0));
+/** What the card wants paid now: its balance minus installment months not yet billed. */
+const cardDueNow = (a) => (isCard(a) ? r2(Math.max(0, a.balance - unbilledPrincipal(a))) : 0);
+
+function instTx(cardId, p, kind, amount, day, base = new Date(), n = 0) {
+  const label = { interest: 'interest', fee: 'processing fee', termination: 'pre-termination fee' }[kind];
+  return {
+    id: `${p.id}-${kind === 'interest' ? `i${n}` : kind}`, type: 'expense', amount: r2(amount), categoryId: INTEREST_CATEGORY.id,
+    accountId: cardId, toAccountId: null, date: isoFromYmd(day, base),
+    note: `${p.title} · ${label}`, splits: [], receiptImage: null, recurringId: null,
+    installmentId: p.id, installmentKind: kind, createdAt: new Date().toISOString(),
+  };
+}
+
+/** Save a card's plans and the transactions a plan step adds or removes, in one database write. */
+async function writeCardPlans(cardId, plans, { add = [], remove = [] } = {}) {
+  const accMap = cloneAccounts([cardId, ...add.map((t) => t.accountId), ...remove.map((t) => t.accountId)]);
+  const card = accMap.get(cardId);
+  if (!card) throw new Error('That card was removed.');
+  card.installments = plans;
+  remove.forEach((t) => applyTx(accMap, t, -1));
+  add.forEach((t) => applyTx(accMap, t, 1));
+  // The category is created on first use, so it also appears for people who set up before it existed.
+  const category = add.length && !state.cat.has(INTEREST_CATEGORY.id) ? { ...INTEREST_CATEGORY } : null;
+  await FinanceDB.run(['accounts', 'transactions', ...(category ? ['categories'] : [])], 'readwrite', (s) => {
+    accMap.forEach((a) => s.accounts.put(a));
+    remove.forEach((t) => s.transactions.delete(t.id));
+    add.forEach((t) => s.transactions.put(t));
+    if (category) s.categories.put(category);
+  });
+  await loadState();
+}
+
+/** Bill every installment month whose date has arrived; returns the number of months billed. */
+async function processInstallments() {
+  const today = todayYmd();
+  let billedMonths = 0;
+  for (const a of cardAccounts()) {
+    if (!activePlans(a).length) continue;
+    const add = [];
+    let count = 0;
+    const plans = cardPlans(a).map((p) => {
+      if (p.status !== 'active') return p;
+      const rows = instSchedule(p);
+      let billed = clamp(p.billed || 0, 0, p.months);
+      const from = billed;
+      while (billed < p.months && rows[billed].date <= today) {
+        const r = rows[billed];
+        if (r.interest > 0) {
+          const t = instTx(a.id, p, 'interest', r.interest, r.date, BILL_TIME, r.n);
+          t.note = `${p.title} · interest ${r.n}/${p.months}`;
+          add.push(t);
+        }
+        billed++;
+      }
+      if (billed === from) return p;
+      count += billed - from;
+      const done = billed >= p.months;
+      return { ...p, billed, status: done ? 'done' : 'active', closedDate: done ? rows[p.months - 1].date : null, updatedAt: new Date().toISOString() };
+    });
+    if (!count) continue;
+    await writeCardPlans(a.id, plans, { add });
+    billedMonths += count;
+  }
+  return billedMonths;
+}
+
+/** Bills and installment months that came due; returns a toast message or ''. */
+async function processDue() {
+  await loadState(); // another tab may have billed since this one last read
+  const bills = await processRecurring();
+  const months = await processInstallments();
+  const parts = [];
+  if (bills) parts.push(`auto-logged ${bills} recurring ${bills === 1 ? 'payment' : 'payments'}`);
+  if (months) parts.push(`billed ${months} installment ${months === 1 ? 'month' : 'months'}`);
+  const msg = parts.join(' and ');
+  return msg ? msg[0].toUpperCase() + msg.slice(1) : '';
+}
+
+/* =====================================================================
    Demo data
    ===================================================================== */
 function mulberry32(seed) {
@@ -719,6 +862,14 @@ function buildDemoData() {
       { categoryId: 'cat-shopping', amount: 400, note: 'Kitchen towels' },
     ],
   });
+
+  add(-62, 14, 'expense', 18000, 'cat-shopping', 'acc-card', 'New phone');
+  const phone = txs[txs.length - 1];
+  accounts.find((a) => a.id === 'acc-card').installments = [{
+    id: uid(), title: 'New phone', principal: 18000, months: 6, interestMode: 'rate', interestValue: 0.79, processingFee: 0,
+    firstBillDate: ymd(nextMonthlyDay(15, addDays(today, -61))), billed: 0, status: 'active', sourceTxId: phone.id,
+    createdDate: ymd(addDays(today, -62)), closedDate: null, createdAt: created, updatedAt: created,
+  }];
 
   const accMap = new Map(accounts.map((a) => [a.id, a]));
   txs.sort((a, b) => a.date.localeCompare(b.date)).forEach((t) => applyTx(accMap, t, 1));
@@ -947,6 +1098,13 @@ function reportError(err, fallback = 'Something went wrong') {
    Empty-state illustrations (authored SVG)
    ===================================================================== */
 const ART = {
+  installments: `<svg viewBox="0 0 160 112" class="h-24 w-auto" fill="none" aria-hidden="true">
+    <rect x="22" y="16" width="84" height="54" rx="10" class="stroke-zinc-300 dark:stroke-zinc-700" stroke-width="2"/>
+    <path d="M22 32h84M34 56h22" class="stroke-zinc-300 dark:stroke-zinc-700" stroke-width="2" stroke-linecap="round"/>
+    <rect x="54" y="80" width="22" height="16" rx="5" class="fill-indigo-500/10 stroke-indigo-500" stroke-width="2"/>
+    <rect x="82" y="80" width="22" height="16" rx="5" class="stroke-indigo-500" stroke-width="2"/>
+    <rect x="110" y="80" width="22" height="16" rx="5" class="stroke-zinc-300 dark:stroke-zinc-700" stroke-width="2" stroke-dasharray="4 4"/>
+    <path d="M65 70v8M93 70v8" class="stroke-indigo-500" stroke-width="2" stroke-linecap="round" stroke-dasharray="1 4"/></svg>`,
   wallet: `<svg viewBox="0 0 160 112" class="h-24 w-auto" fill="none" aria-hidden="true">
     <rect x="22" y="30" width="116" height="70" rx="14" class="stroke-zinc-300 dark:stroke-zinc-700" stroke-width="2"/>
     <path d="M22 44c0-8 5-13 13-14l78-12c7-1 12 3 12 10v2" class="stroke-zinc-300 dark:stroke-zinc-700" stroke-width="2" stroke-linecap="round"/>
@@ -1195,7 +1353,7 @@ function accountsRail() {
       const util = a.creditLimit ? (a.balance / a.creditLimit) * 100 : 0;
       const tone = util >= 100 ? 'bad' : util >= 75 ? 'warn' : util >= 30 ? 'accent' : 'good';
       const cyc = cardCycle(a);
-      const dueBadge = cyc.dueIn !== null && a.balance > 0
+      const dueBadge = cyc.dueIn !== null && cardDueNow(a) > 0
         ? `<span class="badge ${cyc.dueIn <= 3 ? 'badge-bad' : cyc.dueIn <= 7 ? 'badge-warn' : 'badge-neutral'}">Due ${cyc.dueIn === 0 ? 'today' : cyc.dueIn + 'd'}</span>`
         : '';
       extra = `<div class="mt-3">${a.creditLimit ? progressBar(util, tone) : ''}
@@ -1238,7 +1396,7 @@ function upcomingItems(windowDays = 7) {
     if (n <= windowDays) items.push({ kind: 'recurring', r, date: d, n });
   }
   for (const a of cardAccounts()) {
-    if (!a.dueDay || a.balance <= 0) continue;
+    if (!a.dueDay || cardDueNow(a) <= 0) continue;
     const hasPayment = state.recurring.some((r) => r.type === 'transfer' && r.toAccountId === a.id && dayDiff(now, parseYmd(r.nextDueDate)) <= windowDays);
     if (hasPayment) continue;
     const { due, dueIn } = cardCycle(a);
@@ -1263,7 +1421,7 @@ function upcomingCard() {
         ${iconBubble('card', it.a.color, 'h-9 w-9', 'h-4 w-4')}
         <div class="min-w-0 flex-1"><div class="truncate text-[14px] font-medium">${esc(it.a.name)} payment</div>
           <div class="mt-0.5 flex items-center gap-1.5">${dueBadge(it.n)}<span class="muted truncate text-[12px]">${fmtDate(it.date)}</span></div></div>
-        <div class="flex shrink-0 flex-col items-end gap-1"><span class="text-[14px] font-semibold">${money(it.a.balance)}</span>
+        <div class="flex shrink-0 flex-col items-end gap-1"><span class="text-[14px] font-semibold">${money(cardDueNow(it.a))}</span>
           <button type="button" class="btn btn-secondary btn-sm h-7 px-2.5 text-[12px]" data-action="card-pay" data-id="${it.a.id}">Pay</button></div>
       </div>`;
     }
@@ -1457,6 +1615,18 @@ function billsSection() {
     const cyc = cardCycle(a);
     const util = a.creditLimit ? (a.balance / a.creditLimit) * 100 : 0;
     const tone = util >= 100 ? 'bad' : util >= 75 ? 'warn' : util >= 30 ? 'accent' : 'good';
+    const due = cardDueNow(a);
+    const plans = activePlans(a);
+    const monthly = r2(plans.reduce((s, p) => s + planAmountNow(p), 0));
+    const toBill = r2(plans.reduce((s, p) => s + instSummary(p).leftToBill, 0));
+    const needsCheck = plans.length && (a.balance < unbilledPrincipal(a) - 0.005 || plans.some((p) => p.sourceTxId && !state.transactions.some((t) => t.id === p.sourceTxId)));
+    const inst = plans.length ? `${needsCheck ? `<button type="button" class="mt-3 flex w-full items-center gap-2 rounded-xl bg-amber-500/10 px-3 py-2 text-left text-[12.5px] font-medium text-amber-800 outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/60 dark:text-amber-300" data-action="inst-list" data-id="${a.id}">${icon('alert', 'h-4 w-4 shrink-0')}Installments need a check: Due now may be wrong</button>` : ''}<div class="mt-3 grid grid-cols-2 gap-2">
+        <div class="card-inset px-3 py-2.5"><div class="muted text-[11.5px] font-medium">Due now</div><div class="truncate text-[15px] font-semibold">${money(due)}</div></div>
+        <button type="button" class="card-inset press min-w-0 px-3 py-2.5 text-left outline-none hover:bg-zinc-200/60 focus-visible:ring-2 focus-visible:ring-indigo-500/60 dark:hover:bg-zinc-800/60" data-action="inst-list" data-id="${a.id}" aria-label="${esc(a.name)} installments: ${plans.length} active, ${money(monthly)} a month">
+          <div class="muted flex items-center justify-between text-[11.5px] font-medium"><span class="truncate">${plans.length} ${plans.length === 1 ? 'installment' : 'installments'}</span>${icon('chevronRight', 'h-3.5 w-3.5 shrink-0')}</div>
+          <div class="truncate text-[15px] font-semibold">${money(monthly)}<span class="muted text-[12px] font-medium"> /mo</span></div>
+          <div class="muted truncate text-[11.5px]">${money(toBill)} to bill</div></button>
+      </div>` : '';
     return `<div class="card p-4">
       <div class="flex items-center gap-3">
         ${iconBubble('card', a.color, 'h-9 w-9', 'h-4 w-4')}
@@ -1468,10 +1638,12 @@ function billsSection() {
       </div>
       <div class="mt-3 flex items-baseline justify-between"><span class="text-[17px] font-semibold tracking-tight">${money(Math.max(0, a.balance))}</span><span class="muted text-[12px]">${a.creditLimit ? `of ${money(a.creditLimit)} · ${Math.round(util)}% used` : 'owed'}</span></div>
       ${a.creditLimit ? progressBar(util, tone, 'mt-2') : ''}
+      ${inst}
       <div class="mt-3 flex flex-wrap items-center gap-1.5">
         ${cyc.stmtIn !== null ? `<span class="badge badge-neutral">${icon('calendar', 'h-3 w-3')}Statement ${countdown(cyc.stmtIn)}</span>` : ''}
-        ${cyc.dueIn !== null ? `<span class="badge ${a.balance > 0 && cyc.dueIn <= 3 ? 'badge-bad' : a.balance > 0 && cyc.dueIn <= 7 ? 'badge-warn' : 'badge-neutral'}">${icon('bell', 'h-3 w-3')}Due ${countdown(cyc.dueIn)}</span>` : ''}
+        ${cyc.dueIn !== null ? `<span class="badge ${due > 0 && cyc.dueIn <= 3 ? 'badge-bad' : due > 0 && cyc.dueIn <= 7 ? 'badge-warn' : 'badge-neutral'}">${icon('bell', 'h-3 w-3')}Due ${countdown(cyc.dueIn)}</span>` : ''}
         <span class="flex-1"></span>
+        ${plans.length ? '' : `<button type="button" class="btn btn-ghost btn-sm h-8" data-action="inst-list" data-id="${a.id}">Installments</button>`}
         ${a.balance > 0 ? `<button type="button" class="btn btn-secondary btn-sm h-8" data-action="card-pay" data-id="${a.id}">Pay card</button>` : ''}
       </div>
     </div>`;
@@ -2129,6 +2301,8 @@ function openTransactionForm(existing = null, preset = {}) {
       el.querySelector('#tx-form').addEventListener('submit', async (e) => {
         e.preventDefault();
         if (!valid()) return;
+        if (existing && (f.type !== existing.type || f.accountId !== existing.accountId || parseAmount(f.amount) !== r2(existing.amount))
+          && blockedByPlan(existing, 'change its amount, account or type')) return;
         const btn = el.querySelector('#tx-save');
         btn.disabled = true;
         const t = {
@@ -2143,6 +2317,8 @@ function openTransactionForm(existing = null, preset = {}) {
           splits: splitOn ? f.splits.map((s) => ({ categoryId: s.categoryId, amount: parseAmount(s.amount), note: (s.note || '').trim() })) : [],
           receiptImage: f.receiptImage || null,
           recurringId: existing?.recurringId || preset.recurringId || null,
+          installmentId: existing?.installmentId || null,
+          installmentKind: existing?.installmentKind || null,
           createdAt: existing?.createdAt || new Date().toISOString(),
           updatedAt: new Date().toISOString(),
         };
@@ -2165,7 +2341,18 @@ function openTransactionForm(existing = null, preset = {}) {
   return sheet;
 }
 
+/** The active plan a purchase was converted into, if any; warns and returns it so callers can stop. */
+function blockedByPlan(t, what) {
+  const hit = sourcePlanOf(t);
+  if (!hit || hit.p.status !== 'active') return null;
+  toast(`This purchase is on the installment plan “${hit.p.title}”. Delete the plan first to ${what}.`, {
+    tone: 'warn', duration: 7000, action: 'Open plan', onAction: () => openPlanDetail(hit.a, hit.p),
+  });
+  return hit;
+}
+
 async function removeTransactionWithUndo(t) {
+  if (blockedByPlan(t, 'delete it')) return;
   try {
     await deleteTransaction(t);
     render();
@@ -2178,6 +2365,10 @@ function openTransactionDetail(t) {
   const when = new Date(t.date);
   const typeBadge = { expense: '<span class="badge badge-neutral">Expense</span>', income: '<span class="badge badge-good">Income</span>', transfer: '<span class="badge badge-accent">Transfer</span>', loan: '<span class="badge badge-accent">Loan or repayment</span>' }[t.type];
   const line = (k, val) => `<div class="flex items-start justify-between gap-4 py-2.5 text-[14px]"><span class="muted shrink-0">${k}</span><span class="min-w-0 text-right font-medium">${val}</span></div>`;
+  const plan = sourcePlanOf(t);
+  const fromPlan = t.installmentId ? findPlan(t.installmentId) : null;
+  const canConvert = t.type === 'expense' && isCard(state.acc.get(t.accountId)) && !plan && !t.installmentId && !t.peerId;
+  const planLink = (hit) => `<button type="button" class="rounded text-indigo-600 underline decoration-indigo-600/30 underline-offset-2 outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/60 dark:text-indigo-400" data-plan-open="${hit.p.id}">${esc(hit.p.title)}</button>`;
   const splits = t.splits?.length ? `<div class="mt-4"><span class="label">Split</span><div class="card-inset divide-y divide-zinc-200/70 px-3 dark:divide-zinc-800/80">${t.splits.map((s) => {
     const c = catOf(s.categoryId);
     return `<div class="flex items-center gap-2.5 py-2.5 text-[13.5px]"><span class="h-2.5 w-2.5 shrink-0 rounded-full" style="background:${c.color}"></span><span class="min-w-0 flex-1"><span class="block truncate font-medium">${esc(c.name)}</span>${s.note ? `<span class="muted selectable block truncate text-[12px]">${esc(s.note)}</span>` : ''}</span><span class="font-semibold">${money(s.amount)}</span></div>`;
@@ -2195,17 +2386,25 @@ function openTransactionDetail(t) {
         ${line('Date', `${relDay(when)}, ${fmtTime(when)}`)}
         ${t.note ? line('Note', `<span class="selectable break-words">${esc(t.note)}</span>`) : ''}
         ${t.recurringId ? line('Source', 'Bill') : ''}
+        ${plan ? line('Installments', planLink(plan)) : ''}
+        ${t.installmentId ? line('Source', fromPlan ? `Installment plan ${planLink(fromPlan)}` : 'Installment plan (deleted)') : ''}
       </div>
       ${splits}
       ${t.receiptImage ? `<div class="mt-4"><span class="label">Receipt</span><button type="button" class="press block w-full overflow-hidden rounded-2xl border border-zinc-200/70 outline-none dark:border-zinc-800/80" data-receipt><img src="${t.receiptImage}" alt="Receipt photo" class="max-h-56 w-full object-cover" /></button></div>` : ''}
       ${t.peerId && t.p2pDir === 'out' ? `<button type="button" class="btn btn-secondary mt-6 w-full" data-p2p-receipt>${icon('qr', 'h-4 w-4')}Show receipt code</button>` : ''}
-      <div class="${t.peerId && t.p2pDir === 'out' ? 'mt-2' : 'mt-6'} grid grid-cols-2 gap-2">
+      ${canConvert ? `<button type="button" class="btn btn-secondary mt-6 w-full" data-convert>${icon('layers', 'h-4 w-4')}Convert to installments</button>` : ''}
+      <div class="${(t.peerId && t.p2pDir === 'out') || canConvert ? 'mt-2' : 'mt-6'} grid grid-cols-2 gap-2">
         <button type="button" class="btn btn-danger" data-del>${icon('trash', 'h-4 w-4')}Delete</button>
         <button type="button" class="btn btn-primary" data-edit>${icon('pencil', 'h-4 w-4')}Edit</button>
       </div>`,
     mount(el, layer) {
       el.querySelector('[data-receipt]')?.addEventListener('click', () => openReceiptViewer(t.receiptImage));
       el.querySelector('[data-p2p-receipt]')?.addEventListener('click', () => { layer.close(); setTimeout(() => openReceiptSheet(t), 60); });
+      el.querySelector('[data-convert]')?.addEventListener('click', () => { layer.close(); setTimeout(() => openInstallmentForm({ source: t }), 60); });
+      el.querySelectorAll('[data-plan-open]').forEach((b) => b.addEventListener('click', () => {
+        const hit = findPlan(b.dataset.planOpen);
+        if (hit) { layer.close(); setTimeout(() => openPlanDetail(hit.a, hit.p), 60); }
+      }));
       el.querySelector('[data-edit]').onclick = () => { layer.close(); setTimeout(() => (t.peerId ? openPeerForm({ mode: 'edit', existing: t }) : openTransactionForm(t)), 60); };
       el.querySelector('[data-del]').onclick = async () => { layer.close(); await removeTransactionWithUndo(t); };
     },
@@ -2256,7 +2455,7 @@ function openAccountForm(existing = null) {
         host.querySelector('#acc-delete')?.addEventListener('click', async () => {
           const ok = await confirmSheet({
             title: 'Delete account?',
-            message: `<b>${esc(existing.name)}</b> will be removed.${txCount ? ` Its ${txCount} ${txCount === 1 ? 'transaction stays' : 'transactions stay'} in your history, marked “Removed account”.` : ''} This cannot be undone.`,
+            message: `<b>${esc(existing.name)}</b> will be removed.${txCount ? ` Its ${txCount} ${txCount === 1 ? 'transaction stays' : 'transactions stay'} in your history, marked “Removed account”.` : ''}${activePlans(existing).length ? ` Its ${activePlans(existing).length} active installment ${activePlans(existing).length === 1 ? 'plan is' : 'plans are'} removed too.` : ''} This cannot be undone.`,
             confirmLabel: 'Delete account',
           });
           if (!ok) return;
@@ -2299,11 +2498,19 @@ function openAccountForm(existing = null) {
         sync();
         const n = normalized();
         const err = host.querySelector('#acc-error');
+        const live = existing ? state.acc.get(existing.id) : null;
         const problem = !n.name ? 'Give the account a name.'
+          : live && n.type !== 'credit_card' && activePlans(live).length ? 'This card has active installment plans. Pay them off or delete them first.'
           : n.type === 'credit_card' && f.billingDay && !n.billingDay ? 'Statement day must be between 1 and 31.'
           : n.type === 'credit_card' && f.dueDay && !n.dueDay ? 'Due day must be between 1 and 31.' : '';
         if (problem) { err.textContent = problem; err.classList.remove('hidden'); return; }
         const acc = { ...(existing || { id: uid(), createdAt: new Date().toISOString(), order: state.accounts.length }), ...n };
+        // Billing may have run while the form was open: keep the plans as they are now, and the
+        // stored balance too unless the person typed a new one.
+        if (live) {
+          acc.installments = live.installments;
+          if (n.balance === r2(existing.balance)) acc.balance = live.balance;
+        }
         try {
           await FinanceDB.put('accounts', acc);
           await loadState();
@@ -2318,9 +2525,400 @@ function openAccountForm(existing = null) {
 }
 
 function openCardPayment(a) {
-  const from = liquidAccounts().find((x) => x.balance >= a.balance) || liquidAccounts()[0];
+  const due = cardDueNow(a);
+  const from = liquidAccounts().find((x) => x.balance >= due) || liquidAccounts()[0];
   if (!from) { toast('Add a bank, cash or e-wallet account to pay from.', { tone: 'warn' }); return; }
-  openTransactionForm(null, { type: 'transfer', amount: String(r2(Math.max(0, a.balance))), accountId: from.id, toAccountId: a.id, note: `${a.name} payment` });
+  openTransactionForm(null, { type: 'transfer', amount: due > 0 ? String(due) : '', accountId: from.id, toAccountId: a.id, note: `${a.name} payment` });
+}
+
+/* =====================================================================
+   Card installments: sheets
+   ===================================================================== */
+const PLAN_STATUS = {
+  active: (p) => `<span class="badge badge-accent">${p.billed > 0 ? `Month ${clamp(p.billed, 0, p.months)} of ${p.months}` : 'Not billed yet'}</span>`,
+  done: () => '<span class="badge badge-good">Completed</span>',
+  paid_off: () => '<span class="badge badge-neutral">Paid off early</span>',
+};
+const freshPlans = (cardId) => cardPlans(state.acc.get(cardId));
+const replacePlan = (cardId, id, fn) => freshPlans(cardId).map((x) => (x.id === id ? fn(x) : x));
+const planTxs = (p) => state.transactions.filter((t) => t.installmentId === p.id);
+const sourcePlanOf = (t) => { for (const a of cardAccounts()) { const p = cardPlans(a).find((x) => x.sourceTxId === t.id); if (p) return { a, p }; } return null; };
+const planAmountNow = (p, s = instSummary(p)) => (s.next ? r2(s.next.principal + s.next.interest) : s.monthly);
+
+function interestText(p) {
+  const v = Number(p.interestValue) || 0;
+  if (!v) return 'None';
+  if (p.interestMode === 'rate') return `${v}% a month`;
+  return `${money(v)} ${p.interestMode === 'total' ? 'in total' : 'a month'}`;
+}
+
+function planRow(a, p) {
+  const s = instSummary(p);
+  const sub = p.status === 'active'
+    ? (s.next ? `Next ${fmtDate(parseYmd(s.next.date))} · ${money(s.leftToBill)} to go` : 'Fully billed')
+    : `${p.status === 'done' ? 'Finished' : 'Paid off'} ${p.closedDate ? fmtDate(parseYmd(p.closedDate), true) : ''}`;
+  return `<button type="button" class="row" data-plan="${p.id}">
+    ${iconBubble('layers', a.color, 'h-9 w-9', 'h-4 w-4')}
+    <span class="min-w-0 flex-1">
+      <span class="flex items-center gap-1.5"><span class="truncate text-[14.5px] font-medium">${esc(p.title)}</span>${PLAN_STATUS[p.status]?.(p) || ''}</span>
+      <span class="muted block truncate text-[12.5px]">${esc(sub)}</span>
+    </span>
+    <span class="flex shrink-0 flex-col items-end">
+      <span class="text-[14.5px] font-semibold">${money(planAmountNow(p, s))}</span>
+      <span class="muted text-[11.5px]">a month</span>
+    </span>
+  </button>`;
+}
+
+function openInstallments(card) {
+  const a = state.acc.get(card.id);
+  if (!a) return;
+  const plans = cardPlans(a);
+  const active = plans.filter((p) => p.status === 'active');
+  const finished = plans.filter((p) => p.status !== 'active').sort((x, y) => String(y.closedDate || '').localeCompare(String(x.closedDate || '')));
+  const monthly = r2(active.reduce((s, p) => { const n = instSummary(p).next; return s + (n ? n.principal + n.interest : 0); }, 0));
+  const toBill = r2(active.reduce((s, p) => s + instSummary(p).leftToBill, 0));
+  const mismatch = a.balance < unbilledPrincipal(a) - 0.005;
+  const orphans = active.filter((p) => p.sourceTxId && !state.transactions.some((t) => t.id === p.sourceTxId));
+  const body = plans.length ? `
+      ${active.length ? `<div class="grid grid-cols-2 gap-2">
+        <div class="card-inset px-3 py-2.5"><div class="muted text-[12px] font-medium">Each month</div><div class="truncate text-[15px] font-semibold">${money(monthly)}</div></div>
+        <div class="card-inset px-3 py-2.5"><div class="muted text-[12px] font-medium">Still to bill</div><div class="truncate text-[15px] font-semibold">${money(toBill)}</div></div>
+      </div>
+      <p class="muted mt-2 text-[12.5px] leading-relaxed">Due now is ${money(cardDueNow(a))}: the card balance minus installment months not billed yet.</p>` : ''}
+      ${mismatch ? `<div class="mt-3 flex gap-2.5 rounded-xl bg-amber-500/10 px-3.5 py-3 text-[13px] leading-relaxed text-amber-800 dark:text-amber-300">${icon('alert', 'mt-0.5 h-4 w-4 shrink-0')}<span>${esc(a.name)} owes less than the installments still to bill. A converted purchase may have been deleted, or the balance edited. Check the card balance or the plans.</span></div>` : ''}
+      ${orphans.length ? `<div class="mt-3 flex gap-2.5 rounded-xl bg-amber-500/10 px-3.5 py-3 text-[13px] leading-relaxed text-amber-800 dark:text-amber-300">${icon('alert', 'mt-0.5 h-4 w-4 shrink-0')}<span>The purchase behind ${orphans.map((p) => `“${esc(p.title)}”`).join(', ')} was deleted, so Due now may be too low. Delete the plan if it no longer applies.</span></div>` : ''}
+      ${active.length ? `<div class="-mx-2 mt-3">${active.map((p) => planRow(a, p)).join('')}</div>` : '<p class="muted py-2 text-[13.5px]">No active plans. Finished plans are below.</p>'}
+      ${finished.length ? `<details class="group mt-2"><summary class="row -mx-2 w-auto cursor-pointer list-none text-[13.5px] font-medium text-zinc-600 dark:text-zinc-300 [&::-webkit-details-marker]:hidden">${icon('chevronRight', 'h-4 w-4 text-zinc-400 transition-transform duration-150 group-open:rotate-90')}Finished (${finished.length})</summary>
+        <div class="-mx-2">${finished.map((p) => planRow(a, p)).join('')}</div></details>` : ''}`
+    : emptyState({ art: 'installments', title: 'No installment plans', text: 'Split a card purchase or part of the balance into monthly payments. Interest and fees are logged as they are charged.' });
+  openSheet({
+    title: `${a.name} installments`,
+    body: `${body}
+      <button type="button" class="btn btn-primary mb-1 mt-5 w-full" data-new-plan>${icon('plus', 'h-4 w-4')}New installment plan</button>`,
+    mount(el, layer) {
+      el.querySelector('[data-new-plan]').onclick = () => { layer.close(); setTimeout(() => openInstallmentForm({ card: a }), 60); };
+      el.querySelectorAll('[data-plan]').forEach((b) => b.onclick = () => {
+        const hit = findPlan(b.dataset.plan);
+        if (hit) { layer.close(); setTimeout(() => openPlanDetail(hit.a, hit.p), 60); }
+      });
+    },
+  });
+}
+
+/**
+ * New plan (for a card, or a purchase in source), or editing one that has not been billed yet.
+ * When the first billing date is in the past, months already billed count as part of the
+ * card balance: nothing is logged for them.
+ */
+function openInstallmentForm({ card = null, source = null, existing = null } = {}) {
+  const cards = cardAccounts();
+  if (!cards.length) { toast('Add a credit card first.', { tone: 'warn' }); return; }
+  const today = todayYmd();
+  const f = existing
+    ? { cardId: card.id, title: existing.title, principal: String(existing.principal), months: String(existing.months), mode: existing.interestMode, interest: existing.interestValue ? String(existing.interestValue) : '', fee: existing.processingFee ? String(existing.processingFee) : '', first: existing.firstBillDate, already: '', alreadyEdited: false }
+    : { cardId: (source ? source.accountId : card?.id) || cards[0].id, title: source ? (source.note || catOf(source.categoryId).name) : '', principal: source ? String(source.amount) : '', months: '12', mode: 'rate', interest: '', fee: '', first: '', already: '', alreadyEdited: false };
+  const picks = ['3', '6', '12', '18', '24', '36'];
+  const cur = state.settings.currency;
+  const pickCard = !existing && !source && cards.length > 1;
+  const draft = () => {
+    const months = parseInt(f.months, 10);
+    const p = {
+      principal: parseAmount(f.principal), months: Number.isInteger(months) ? months : 0, interestMode: f.mode,
+      interestValue: f.mode === 'rate' ? Math.max(0, parseFloat(String(f.interest).replace(/[^0-9.]/g, '')) || 0) : parseAmount(f.interest),
+      processingFee: parseAmount(f.fee), firstBillDate: f.first,
+    };
+    const ok = p.principal > 0 && p.months >= 1 && p.months <= INST_MAX_MONTHS && plausibleYmd(p.firstBillDate);
+    const rows = ok ? instSchedule(p) : [];
+    const past = rows.filter((r) => r.date < today).length;
+    return { p, ok, rows, past };
+  };
+  openSheet({
+    title: existing ? 'Edit installment plan' : 'New installment plan',
+    focus: existing || source ? null : '#i-title',
+    body: `<form id="i-form" novalidate autocomplete="off"><div id="i-body"></div><div id="i-preview" aria-live="polite"></div>
+      <p id="i-error" class="mt-3 hidden text-[13px] font-medium text-rose-600 dark:text-rose-400" role="alert"></p>
+      <button type="submit" class="btn btn-primary mb-1 mt-5 w-full">${existing ? 'Save changes' : 'Create plan'}</button></form>`,
+    mount(el, layer) {
+      const host = el.querySelector('#i-body');
+      const preview = el.querySelector('#i-preview');
+      const q = (s) => host.querySelector(s);
+      const sync = () => {
+        f.title = q('#i-title').value; f.principal = q('#i-principal').value; f.months = q('#i-months').value;
+        f.interest = q('#i-interest').value; f.fee = q('#i-fee').value; f.first = q('#i-first').value;
+        if (q('#i-card')) f.cardId = q('#i-card').value;
+        if (f.alreadyEdited) f.already = q('#i-already').value;
+      };
+      const drawPreview = () => {
+        const d = draft();
+        // "Months already billed" shows only for a past first billing date. It is toggled in place,
+        // never redrawn, so typing a date with the keyboard keeps focus. Until edited, it follows the date.
+        q('#i-already-wrap').classList.toggle('hidden', !d.past);
+        if (!f.alreadyEdited) { f.already = d.past ? String(d.past) : ''; q('#i-already').value = f.already; }
+        if (!d.ok) { preview.innerHTML = '<div class="card-inset mt-5 px-4 py-3.5 text-[13px] text-zinc-500 dark:text-zinc-400">Enter the amount, months and first billing date to see the monthly payment.</div>'; return; }
+        const s = instSummary({ ...d.p, billed: 0, status: 'active' });
+        const last = d.rows[d.rows.length - 1];
+        const line = (k, v) => `<div class="flex justify-between gap-3 py-1"><span class="muted">${k}</span><span class="font-medium">${v}</span></div>`;
+        preview.innerHTML = `<div class="card-inset mt-5 px-4 py-3.5">
+          <div class="flex flex-wrap items-baseline gap-x-1.5"><span class="text-[22px] font-semibold tracking-tight">${money(s.monthly)}</span><span class="muted text-[13px]">a month for ${d.p.months} ${d.p.months === 1 ? 'month' : 'months'}</span></div>
+          <div class="mt-2 text-[13px]">
+            ${line('Amount converted', money(d.p.principal))}
+            ${line('Interest', money(s.totalInterest))}
+            ${d.p.processingFee ? line('Processing fee', money(d.p.processingFee)) : ''}
+            <div class="mt-1 flex justify-between gap-3 border-t border-zinc-200/70 pt-2 dark:border-zinc-800/80"><span class="font-medium">Total cost</span><span class="font-semibold">${money(s.totalCost)}</span></div>
+          </div>
+          <div class="muted mt-2 text-[12px]">Billed ${fmtDate(parseYmd(d.rows[0].date), true)}${d.rows.length > 1 ? ` to ${fmtDate(parseYmd(last.date), true)}` : ''}</div>
+        </div>`;
+      };
+      const draw = () => {
+        const m = String(parseInt(f.months, 10));
+        host.innerHTML = `
+          ${pickCard ? `<label class="mb-3 block"><span class="label">Card</span><select id="i-card" class="field">${cards.map((c) => `<option value="${c.id}" ${c.id === f.cardId ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select></label>` : ''}
+          <label class="block"><span class="label">Name</span><input id="i-title" class="field" maxlength="60" placeholder="e.g. New phone" value="${esc(f.title)}" /></label>
+          <label class="mt-3 block"><span class="label">Amount converted</span><input id="i-principal" class="field font-semibold" inputmode="decimal" placeholder="0.00" value="${esc(f.principal)}" /></label>
+          ${source ? `<p class="muted mt-1.5 text-[12px]">From ${esc(source.note || catOf(source.categoryId).name)}, ${fmtDate(new Date(source.date), true)}, on ${esc(accName(source.accountId))}.</p>` : ''}
+          <div class="mt-4"><span class="label" id="i-months-label">Months</span>
+            <div class="grid grid-cols-[1fr_68px] gap-2">${seg('i-months', picks.map((x) => [x, x]), picks.includes(m) ? m : '', 6)}
+              <input id="i-months" class="field px-2 text-center font-semibold" inputmode="numeric" maxlength="2" aria-labelledby="i-months-label" value="${esc(f.months)}" /></div></div>
+          <div class="mt-4"><span class="label" id="i-interest-label">Interest</span>${seg('i-mode', [['rate', '% a month'], ['total', 'Total'], ['monthly', 'Per month']], f.mode)}
+            <div class="relative mt-2"><input id="i-interest" class="field pr-24" inputmode="decimal" aria-labelledby="i-interest-label" placeholder="${f.mode === 'rate' ? '0.79' : '0.00'}" value="${esc(f.interest)}" /><span class="muted pointer-events-none absolute right-3.5 top-1/2 -translate-y-1/2 text-[13px]">${f.mode === 'rate' ? '% a month' : `${esc(cur)} ${f.mode === 'total' ? 'in total' : 'a month'}`}</span></div>
+            <p class="muted mt-1.5 text-[12px]">${f.mode === 'rate' ? 'Add-on rate on the amount converted, the same every month. Blank means 0%.' : f.mode === 'total' ? 'All the interest for the whole term, split evenly across the months.' : 'The interest charged every month.'}</p></div>
+          <div class="mt-3 grid grid-cols-2 gap-3">
+            <label><span class="label">Processing fee</span><input id="i-fee" class="field" inputmode="decimal" placeholder="Optional" value="${esc(f.fee)}" /></label>
+            <label><span class="label">First billing date</span><input id="i-first" type="date" class="field" value="${esc(f.first)}" /></label>
+          </div>
+          <div id="i-already-wrap" class="mt-3 hidden"><label class="block"><span class="label">Months already billed</span><input id="i-already" class="field" inputmode="numeric" maxlength="2" value="${esc(f.already)}" /></label>
+            <p class="muted mt-1.5 text-[12px] leading-relaxed">The first billing date is in the past. Months already billed are treated as part of the card balance, so their interest is not logged. Lower the number to log the interest for some of them.</p></div>`;
+        host.querySelectorAll('[data-seg="i-months"]').forEach((b) => b.onclick = () => { sync(); f.months = b.dataset.value; draw(); });
+        host.querySelectorAll('[data-seg="i-mode"]').forEach((b) => b.onclick = () => { sync(); f.mode = b.dataset.value; draw(); q('#i-interest').focus(); });
+        host.querySelectorAll('input, select').forEach((x) => x.addEventListener('input', () => {
+          if (x.id === 'i-already') f.alreadyEdited = true;
+          sync();
+          if (x.id === 'i-months') {
+            const v = String(parseInt(f.months, 10));
+            host.querySelectorAll('[data-seg="i-months"]').forEach((b) => { const on = b.dataset.value === v; b.classList.toggle('seg-on', on); b.setAttribute('aria-checked', on); });
+          }
+          drawPreview();
+        }));
+        drawPreview();
+      };
+
+      el.querySelector('#i-form').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        sync();
+        const err = el.querySelector('#i-error');
+        const fail = (msg) => { err.textContent = msg; err.classList.remove('hidden'); };
+        const a = state.acc.get(f.cardId);
+        const d = draft();
+        const already = d.past ? (/^\d+$/.test(String(f.already).trim()) ? parseInt(f.already, 10) : NaN) : 0;
+        const title = cleanText(f.title, 60);
+        const plain = (v) => !String(v).trim() || AMOUNT_RE.test(String(v).trim());
+        if (!a || !isCard(a)) return fail('That card was removed. Choose another.');
+        if (existing && !cardPlans(a).some((x) => x.id === existing.id && x.status === 'active' && !(x.billed > 0))) return fail('This plan has been billed since you opened it. Close and reopen it.');
+        if (!title) return fail('Give the plan a name.');
+        if (!plain(f.principal) || !(d.p.principal > 0)) return fail('Enter the amount converted as a number, e.g. 18000.');
+        if (!plain(f.interest)) return fail(f.mode === 'rate' ? 'Enter the rate as a number, e.g. 0.79 for 0.79%.' : 'Enter the interest as an amount, e.g. 1200.');
+        if (!plain(f.fee)) return fail('Enter the processing fee as an amount, or leave it blank.');
+        if (!/^\d+$/.test(String(f.months).trim())) return fail(`Months must be a whole number from 1 to ${INST_MAX_MONTHS}.`);
+        if (!(d.p.months >= 1 && d.p.months <= INST_MAX_MONTHS)) return fail(`Months must be between 1 and ${INST_MAX_MONTHS}.`);
+        if (f.mode === 'rate' && d.p.interestValue > 10) return fail('That monthly rate looks too high. Enter it as a percent, e.g. 0.79 for 0.79%.');
+        if (!d.ok) return fail(f.first ? 'That first billing date does not look right. Choose it again.' : 'Choose the first billing date.');
+        if (instSummary({ ...d.p, billed: 0, status: 'active' }).totalInterest > d.p.principal) return fail('The interest adds up to more than the amount converted. Check the interest type and value.');
+        if (d.p.processingFee > d.p.principal) return fail('The processing fee is more than the amount converted.');
+        if (source && d.p.firstBillDate < txDay(source)) return fail(`The first billing date is before the purchase (${fmtDate(new Date(source.date), true)}).`);
+        if (!Number.isInteger(already) || already < 0 || already > d.past) return fail(`Months already billed must be between 0 and ${d.past}.`);
+        if (already >= d.p.months) return fail('Every month is already billed, so there is nothing left to track.');
+        const unbilled = r2(d.rows.slice(already).reduce((s, r) => s + r.principal, 0));
+        const room = r2(cardDueNow(a) + (existing ? instSummary(existing).unbilledPrincipal : 0));
+        if (unbilled > room + 0.005) return fail(`That is more than ${a.name} owes now (${money(room)}). Log the purchase on this card first.`);
+        err.classList.add('hidden');
+
+        const now = new Date().toISOString();
+        const plan = {
+          ...(existing || { id: uid(), sourceTxId: source?.id || null, createdDate: today, createdAt: now, closedDate: null }),
+          title, principal: d.p.principal, months: d.p.months, interestMode: d.p.interestMode, interestValue: d.p.interestValue,
+          processingFee: d.p.processingFee, firstBillDate: d.p.firstBillDate, billed: already, status: 'active', updatedAt: now,
+        };
+        // The processing fee is logged once, on the day the plan was created. Editing replaces it.
+        const oldFees = existing ? planTxs(existing).filter((t) => t.installmentKind === 'fee') : [];
+        const keepFee = oldFees.length === 1 && r2(oldFees[0].amount) === plan.processingFee;
+        const remove = keepFee ? [] : oldFees;
+        const add = !keepFee && plan.processingFee > 0 ? [instTx(a.id, plan, 'fee', plan.processingFee, plan.createdDate || today)] : [];
+        if (keepFee && oldFees[0].note !== `${title} · processing fee`) { remove.push(oldFees[0]); add.push({ ...oldFees[0], note: `${title} · processing fee` }); }
+        const plans = existing ? replacePlan(a.id, existing.id, () => plan) : [...freshPlans(a.id), plan];
+        const btn = el.querySelector('button[type="submit"]');
+        btn.disabled = true;
+        try {
+          await writeCardPlans(a.id, plans, { add, remove });
+        } catch (er) { btn.disabled = false; reportError(er, 'Not saved'); return; }
+        layer.close();
+        try { await processInstallments(); } catch (er) { reportError(er, 'Saved, but due months were not billed yet'); }
+        render();
+        if (existing) { toast('Plan updated', { tone: 'success' }); return; }
+        {
+          const saved = findPlan(plan.id)?.p;
+          const billedNow = saved ? (saved.billed || 0) - already : 0;
+          const what = saved?.status === 'done' ? ' · every month billed' : billedNow ? ` · ${billedNow} ${billedNow === 1 ? 'month' : 'months'} billed` : '';
+          toast(`${title}: ${money(instSummary(plan).monthly)} a month${what}`, {
+            tone: 'success', action: 'Undo',
+            onAction: async () => {
+              const hit = findPlan(plan.id);
+              if (!hit) return;
+              await writeCardPlans(hit.a.id, freshPlans(hit.a.id).filter((x) => x.id !== plan.id), { remove: planTxs(plan) });
+              render(); toast('Plan removed');
+            },
+          });
+        }
+      });
+      draw();
+    },
+  });
+}
+
+function openPlanDetail(card, plan) {
+  const a = state.acc.get(card.id);
+  const p = cardPlans(a).find((x) => x.id === plan.id);
+  if (!a || !p) return;
+  const s = instSummary(p);
+  const src = p.sourceTxId ? state.transactions.find((t) => t.id === p.sourceTxId) : null;
+  const termination = planTxs(p).filter((t) => t.installmentKind === 'termination');
+  const editable = s.billed === 0 && p.status === 'active';
+  const line = (k, v) => `<div class="flex items-start justify-between gap-4 py-2.5 text-[14px]"><span class="muted shrink-0">${k}</span><span class="min-w-0 text-right font-medium">${v}</span></div>`;
+  const schedule = s.rows.map((r) => {
+    const done = r.n <= s.billed;
+    const dropped = !done && p.status !== 'active';
+    return `<div class="flex items-center gap-3 py-2 text-[13px] ${dropped ? 'opacity-50' : ''}">
+      <span class="flex h-5 w-5 shrink-0 items-center justify-center rounded-full ${done ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400' : 'border border-zinc-300 text-zinc-400 dark:border-zinc-700'}">${done ? icon('check', 'h-3 w-3') : `<span class="text-[10px] font-semibold">${r.n}</span>`}</span>
+      <span class="min-w-0 flex-1"><span class="block font-medium">${fmtDate(parseYmd(r.date), true)}</span><span class="muted block text-[11.5px]">${money(r.principal)} + ${money(r.interest)} interest</span></span>
+      <span class="shrink-0 font-semibold ${dropped ? 'line-through' : ''}">${money(r.principal + r.interest)}</span></div>`;
+  }).join('');
+  const when = p.status === 'active' ? (s.next ? `Next ${fmtDate(parseYmd(s.next.date))}` : '')
+    : p.closedDate ? `${p.status === 'paid_off' ? 'Paid off' : 'Finished'} ${fmtDate(parseYmd(p.closedDate), true)}` : '';
+  openSheet({
+    title: p.title,
+    body: `
+      <div class="flex items-center gap-2">${PLAN_STATUS[p.status](p)}<span class="muted truncate text-[12.5px]">${esc(a.name)}</span></div>
+      <div class="mt-2 flex items-baseline gap-1.5"><span class="text-[32px] font-semibold tracking-tight">${money(planAmountNow(p, s))}</span><span class="muted text-[14px]">a month</span></div>
+      ${progressBar((s.billed / p.months) * 100, p.status === 'done' ? 'good' : p.status === 'paid_off' ? 'neutral' : 'accent', 'mt-3 h-2')}
+      <div class="muted mt-2 flex justify-between gap-3 text-[13px]"><span>${s.billed} of ${p.months} billed</span><span>${when}</span></div>
+      <div class="mt-3 divide-y divide-zinc-200/70 dark:divide-zinc-800/80">
+        ${line('Amount converted', money(p.principal))}
+        ${line('Interest', esc(interestText(p)))}
+        ${line('Total interest', money(s.totalInterest))}
+        ${p.processingFee ? line('Processing fee', money(p.processingFee)) : ''}
+        ${line('Total cost', money(s.totalCost))}
+        ${p.status === 'active' ? line('Still to bill', money(s.leftToBill)) : ''}
+        ${termination.map((t) => line('Pre-termination fee', money(t.amount))).join('')}
+        ${src ? line('Purchase', `<button type="button" class="rounded text-indigo-600 underline decoration-indigo-600/30 underline-offset-2 outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/60 dark:text-indigo-400" data-src>${esc(src.note || catOf(src.categoryId).name)}</button>`) : ''}
+      </div>
+      <div class="mt-4"><span class="label">Schedule</span><div class="card-inset divide-y divide-zinc-200/70 px-3 dark:divide-zinc-800/80">${schedule}</div></div>
+      ${p.status === 'active' ? `<button type="button" class="btn btn-secondary mt-6 w-full" data-payoff>${icon('check', 'h-4 w-4')}Pay off early</button>` : ''}
+      <div class="${p.status === 'active' ? 'mt-2' : 'mt-6'} mb-1 grid grid-cols-2 gap-2">
+        <button type="button" class="btn btn-danger" data-del>${icon('trash', 'h-4 w-4')}Delete</button>
+        <button type="button" class="btn btn-primary" data-edit>${icon('pencil', 'h-4 w-4')}${editable ? 'Edit' : 'Rename'}</button>
+      </div>`,
+    mount(el, layer) {
+      const next = (fn) => { layer.close(); setTimeout(fn, 60); };
+      el.querySelector('[data-src]')?.addEventListener('click', () => next(() => openTransactionDetail(src)));
+      el.querySelector('[data-payoff]')?.addEventListener('click', () => next(() => openPayOff(a, p)));
+      el.querySelector('[data-edit]').onclick = () => next(() => (editable ? openInstallmentForm({ card: a, existing: p }) : openRenamePlan(a, p)));
+      el.querySelector('[data-del]').onclick = async () => {
+        const shown = planTxs(p);
+        const total = r2(shown.reduce((x, t) => x + t.amount, 0));
+        const ok = await confirmSheet({
+          title: 'Delete this plan?',
+          message: `<b>${esc(p.title)}</b> will be removed${shown.length ? `, with the ${shown.length} interest and fee ${shown.length === 1 ? 'transaction' : 'transactions'} it logged (${money(total)})` : ''}. ${src ? 'The original purchase stays.' : 'The card balance it came from stays.'}`,
+          confirmLabel: 'Delete plan',
+        });
+        if (!ok) return;
+        layer.close();
+        // Billing may have run while the sheet was open: work from the plan as it is now.
+        const hit = findPlan(p.id);
+        if (!hit) return;
+        const cur = hit.p;
+        const txs = planTxs(cur);
+        try {
+          await writeCardPlans(a.id, freshPlans(a.id).filter((x) => x.id !== p.id), { remove: txs });
+          render();
+          toast('Plan deleted', {
+            action: 'Undo',
+            onAction: async () => {
+              if (!state.acc.has(a.id)) { toast('That card was removed.', { tone: 'warn' }); return; }
+              if (findPlan(p.id)) return;
+              await writeCardPlans(a.id, [...freshPlans(a.id), cur], { add: txs }); render(); toast('Restored', { tone: 'success' });
+            },
+          });
+        } catch (err) { reportError(err, 'Not deleted'); }
+      };
+    },
+  });
+}
+
+function openPayOff(a, p) {
+  const s = instSummary(p);
+  const futureInterest = r2(s.rows.slice(s.billed).reduce((x, r) => x + r.interest, 0));
+  openSheet({
+    title: 'Pay off early',
+    body: `<form id="po-form" novalidate autocomplete="off">
+      <p class="text-[15px] leading-relaxed text-zinc-600 dark:text-zinc-300">The ${money(s.unbilledPrincipal)} not billed yet becomes due now on ${esc(a.name)}.${futureInterest ? ` The remaining ${money(futureInterest)} of interest is not charged.` : ''}</p>
+      <label class="mt-4 block"><span class="label">Pre-termination fee</span><input id="po-fee" class="field" inputmode="decimal" placeholder="Optional" /></label>
+      <p class="muted mt-1.5 text-[12px]">If the bank charges one, it is logged under Interest &amp; fees today.</p>
+      <div class="mb-1 mt-6 grid grid-cols-2 gap-2">
+        <button type="button" class="btn btn-secondary" data-dismiss>Cancel</button>
+        <button type="submit" class="btn btn-primary">Pay off</button>
+      </div></form>`,
+    mount(el, layer) {
+      el.querySelector('#po-form').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const btn = el.querySelector('button[type="submit"]');
+        if (btn.disabled) return;
+        const cur = findPlan(p.id);
+        if (!cur || cur.p.status !== 'active') { layer.close(); return; }
+        const raw = el.querySelector('#po-fee').value.trim();
+        const fee = parseAmount(raw);
+        if (raw && (!AMOUNT_RE.test(raw) || fee > cur.p.principal)) { toast(`Enter the fee as an amount up to ${money(cur.p.principal)}.`, { tone: 'warn' }); return; }
+        const add = fee > 0 ? [instTx(a.id, cur.p, 'termination', fee, todayYmd())] : [];
+        btn.disabled = true;
+        try {
+          await writeCardPlans(a.id, replacePlan(a.id, p.id, (x) => ({ ...x, status: 'paid_off', closedDate: todayYmd(), updatedAt: new Date().toISOString() })), { add });
+          layer.close(); render();
+          toast(`Paid off. ${money(cardDueNow(state.acc.get(a.id)))} due now on ${a.name}`, {
+            tone: 'success', action: 'Undo',
+            onAction: async () => {
+              if (!findPlan(p.id)) return;
+              await writeCardPlans(a.id, replacePlan(a.id, p.id, () => cur.p), { remove: add.filter((t) => state.transactions.some((x) => x.id === t.id)) });
+              render();
+            },
+          });
+        } catch (err) { btn.disabled = false; reportError(err, 'Not saved'); }
+      });
+    },
+  });
+}
+
+function openRenamePlan(a, p) {
+  openSheet({
+    title: 'Rename plan',
+    focus: '#rp-name',
+    body: `<form id="rp-form" novalidate autocomplete="off">
+      <label class="block"><span class="label">Name</span><input id="rp-name" class="field" maxlength="60" value="${esc(p.title)}" /></label>
+      <p class="muted mt-2 text-[12.5px] leading-relaxed">Months, interest and amounts are fixed once the first month is billed. To change them, pay the plan off early, or delete it and create a new one.</p>
+      <button type="submit" class="btn btn-primary mb-1 mt-6 w-full">Save</button></form>`,
+    mount(el, layer) {
+      el.querySelector('#rp-form').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const btn = el.querySelector('button[type="submit"]');
+        if (btn.disabled) return;
+        const title = cleanText(el.querySelector('#rp-name').value, 60);
+        if (!title) { toast('Give the plan a name.', { tone: 'warn' }); return; }
+        btn.disabled = true;
+        try {
+          await writeCardPlans(a.id, replacePlan(a.id, p.id, (x) => ({ ...x, title, updatedAt: new Date().toISOString() })));
+          layer.close(); render(); toast('Plan renamed', { tone: 'success' });
+        } catch (err) { btn.disabled = false; reportError(err, 'Not saved'); }
+      });
+    },
+  });
 }
 
 /* =====================================================================
@@ -2764,6 +3362,18 @@ function validateBackup(json) {
     const key = k === 'settings' ? 'key' : 'id';
     if (data[k].some((o) => !o || typeof o !== 'object' || o[key] === undefined || o[key] === null)) throw new Error(`Some “${k}” records have no ${key}.`);
   }
+  const num = (v, min = 0) => typeof v === 'number' && Number.isFinite(v) && v >= min;
+  const planIds = new Set();
+  const planOk = (p) => p && typeof p === 'object' && typeof p.id === 'string' && p.id && !planIds.has(p.id) && planIds.add(p.id)
+    && typeof p.title === 'string' && p.title.trim() && num(p.principal) && p.principal > 0
+    && Number.isInteger(p.months) && p.months >= 1 && p.months <= INST_MAX_MONTHS
+    && ['rate', 'total', 'monthly'].includes(p.interestMode) && num(p.interestValue) && (p.processingFee == null || num(p.processingFee))
+    && Number.isInteger(p.billed) && p.billed >= 0 && p.billed <= p.months
+    && plausibleYmd(p.firstBillDate) && ['active', 'paid_off', 'done'].includes(p.status);
+  for (const a of data.accounts) {
+    if (a.installments === undefined || a.installments === null) continue;
+    if (!Array.isArray(a.installments) || (a.installments.length && a.type !== 'credit_card') || !a.installments.every(planOk)) throw new Error('Some installment plans are malformed.');
+  }
   for (const t of data.transactions) {
     if (!['expense', 'income', 'transfer', 'loan'].includes(t.type) || !Number.isFinite(Number(t.amount)) || !t.date || (t.type === 'loan' && (!t.peerId || !['in', 'out'].includes(t.p2pDir)))) throw new Error('Some transactions are malformed.');
   }
@@ -2794,6 +3404,7 @@ async function importBackup() {
       await FinanceDB.replaceAll(data);
       await loadState();
       if (!state.settings.seeded) await setSetting('seeded', true);
+      try { await processDue(); } catch (err) { console.error(err); }
       applyTheme(); render();
       toast(`Restored ${data.transactions.length} transactions`, { tone: 'success' });
     } catch (err) { reportError(err, 'Restore failed'); }
@@ -2835,7 +3446,7 @@ async function loadDemo() {
   try {
     await FinanceDB.replaceAll(buildDemoData(), true);
     await loadState();
-    await processRecurring();
+    await processDue();
     ui.view = 'home';
     render();
     toast('Demo data loaded. Clear it any time from Insights.', { tone: 'success', duration: 5000 });
@@ -3605,6 +4216,7 @@ document.addEventListener('click', async (e) => {
     case 'account-new': openAccountForm(); break;
     case 'account-open': { const a = state.acc.get(id); if (a) openAccountForm(a); break; }
     case 'card-pay': { const a = state.acc.get(id); if (a) openCardPayment(a); break; }
+    case 'inst-list': { const a = state.acc.get(id); if (a) openInstallments(a); break; }
     case 'quick-add': { const t = findBy(state.templates, id); if (t) quickAdd(t); break; }
     case 'template-new': openTemplateForm(); break;
     case 'templates-manage': openTemplatesManager(); break;
@@ -3654,9 +4266,9 @@ async function boot() {
     await seedDefaults();
     await loadState();
     applyTheme();
-    const logged = await processRecurring();
+    const logged = await processDue();
     render();
-    if (logged) toast(`Auto-logged ${logged} recurring ${logged === 1 ? 'payment' : 'payments'}`, { tone: 'success' });
+    if (logged) toast(logged, { tone: 'success' });
     // Home-screen shortcut: "Add transaction".
     if (new URLSearchParams(location.search).get('action') === 'add') {
       history.replaceState(null, '', location.pathname);
@@ -3680,9 +4292,9 @@ async function boot() {
   document.addEventListener('visibilitychange', async () => {
     if (document.visibilityState !== 'visible' || todayYmd() === lastDay) return;
     lastDay = todayYmd();
-    const n = await processRecurring();
+    const msg = await processDue();
     render();
-    if (n) toast(`Auto-logged ${n} recurring ${n === 1 ? 'payment' : 'payments'}`, { tone: 'success' });
+    if (msg) toast(msg, { tone: 'success' });
   });
 }
 

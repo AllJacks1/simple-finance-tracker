@@ -1800,7 +1800,8 @@ function remindersRow(item) {
   const [sub, badge] = {
     on: ['Daily, for bills due within 3 days', '<span class="badge badge-good">On</span>'],
     off: ['Daily alerts, even when Pitaka is closed', '<span class="badge badge-neutral">Off</span>'],
-    'not-installed': ['Install Pitaka to the home screen first', '<span class="badge badge-warn">Not installed</span>'],
+    'not-installed': ['Install Pitaka as an app first', '<span class="badge badge-warn">Not installed</span>'],
+    'sync-blocked': ['Allow Background sync in Chrome site settings', '<span class="badge badge-warn">Blocked</span>'],
     blocked: ['Turn on notifications in Android settings', '<span class="badge badge-warn">Blocked</span>'],
     unsupported: ['Not available in this browser', '<span class="badge badge-neutral">Unavailable</span>'],
   }[status];
@@ -3497,18 +3498,26 @@ async function periodicSyncAllowed() {
   catch (_) { return false; }
 }
 
-/** Refresh state.reminderStatus: unsupported | blocked | not-installed | on | off. */
+// Chrome allows the daily wake-up only for an installed app, and only while the site's Background sync
+// setting is on. Running as an app window rules out the first, so the setting is what is blocking it.
+const syncDeniedStatus = () => (matchMedia('(display-mode: standalone)').matches ? 'sync-blocked' : 'not-installed');
+const SYNC_DENIED_TOAST = {
+  'not-installed': 'Install Pitaka as an app, then turn this on there',
+  'sync-blocked': "Allow Background sync for Pitaka in Chrome's site settings",
+};
+
+/** Refresh state.reminderStatus: unsupported | blocked | not-installed | sync-blocked | on | off. */
 async function checkReminders() {
   if (!remindersSupported()) { state.reminderStatus = 'unsupported'; return; }
   if (Notification.permission === 'denied') { state.reminderStatus = 'blocked'; return; }
   if (!state.settings.reminders) { state.reminderStatus = 'off'; return; }
-  if (!(await periodicSyncAllowed())) { state.reminderStatus = 'not-installed'; return; }
+  if (!(await periodicSyncAllowed())) { state.reminderStatus = syncDeniedStatus(); return; }
   try {
     // Registering again is harmless and restores the wake-up after a reinstall or a restored backup.
     const reg = await navigator.serviceWorker.ready;
     await reg.periodicSync.register(REMINDER_TAG, { minInterval: 12 * 60 * 60 * 1000 });
     state.reminderStatus = Notification.permission === 'granted' ? 'on' : 'off';
-  } catch (_) { state.reminderStatus = 'not-installed'; }
+  } catch (_) { state.reminderStatus = syncDeniedStatus(); }
 }
 
 async function toggleReminders() {
@@ -3529,7 +3538,7 @@ async function toggleReminders() {
   }
   if (!(await periodicSyncAllowed())) {
     await checkReminders(); renderView();
-    toast('Install Pitaka to the home screen first', { tone: 'warn' });
+    toast(SYNC_DENIED_TOAST[syncDeniedStatus()], { tone: 'warn' });
     return;
   }
   await setSetting('reminders', true);

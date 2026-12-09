@@ -1,10 +1,13 @@
 /* Pitaka service worker: precache on install, stale-while-revalidate at runtime. */
-const VERSION = 'pitaka-v7';
+const VERSION = 'pitaka-v8';
 const CACHE = `pitaka-cache-${VERSION}`;
 
 // Icons are real files, not data URLs, so Chrome on Android can install a full app (WebAPK) instead of a shortcut.
 const ICONS = ['./icons/icon-192.png', './icons/icon-512.png', './icons/maskable-192.png', './icons/maskable-512.png'];
-const CORE = ['./', './index.html', './manifest.json', ...ICONS];
+// The shell is cached under './' only. Some hosts (Cloudflare) redirect ./index.html to ./,
+// and a redirected response cannot answer a page load, so ./index.html is never cached.
+const SHELL = './';
+const CORE = [SHELL, './manifest.json', ...ICONS];
 
 // Pinned CDN builds, identical to the URLs used in index.html.
 const CDN = [
@@ -90,7 +93,7 @@ async function staleWhileRevalidate(event, request, cacheKey) {
   const fresh = await network;
   if (fresh) return fresh;
   if (request.mode === 'navigate') {
-    const shell = await cache.match('./index.html');
+    const shell = await cache.match(SHELL);
     if (shell) return shell;
   }
   return new Response('Offline', { status: 503, statusText: 'Offline' });
@@ -309,7 +312,7 @@ self.addEventListener('fetch', (event) => {
 
   if (request.mode === 'navigate' && url.origin === self.location.origin) {
     // Every in-scope navigation is the single-page shell.
-    event.respondWith(staleWhileRevalidate(event, request, new URL('./index.html', self.registration.scope).href));
+    event.respondWith(staleWhileRevalidate(event, request, new URL(SHELL, self.registration.scope).href));
     return;
   }
 

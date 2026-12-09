@@ -1,8 +1,10 @@
 /* Pitaka service worker: precache on install, stale-while-revalidate at runtime. */
-const VERSION = 'pitaka-v6';
+const VERSION = 'pitaka-v7';
 const CACHE = `pitaka-cache-${VERSION}`;
 
-const CORE = ['./', './index.html', './manifest.json'];
+// Icons are real files, not data URLs, so Chrome on Android can install a full app (WebAPK) instead of a shortcut.
+const ICONS = ['./icons/icon-192.png', './icons/icon-512.png', './icons/maskable-192.png', './icons/maskable-512.png'];
+const CORE = ['./', './index.html', './manifest.json', ...ICONS];
 
 // Pinned CDN builds, identical to the URLs used in index.html.
 const CDN = [

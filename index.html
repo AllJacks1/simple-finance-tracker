@@ -1621,6 +1621,23 @@ function viewInsights() {
   return rangeCtl + summary + chartsHtml + settingsSection();
 }
 
+function remindersRow(item) {
+  // Clear all data or a restored backup can switch the setting off before the next status check.
+  const status = state.reminderStatus === 'on' && !state.settings.reminders ? 'off' : state.reminderStatus || 'off';
+  const [sub, badge] = {
+    on: ['Daily, for bills due within 3 days', '<span class="badge badge-good">On</span>'],
+    off: ['Daily alerts, even when Pitaka is closed', '<span class="badge badge-neutral">Off</span>'],
+    'not-installed': ['Install Pitaka to the home screen first', '<span class="badge badge-warn">Not installed</span>'],
+    blocked: ['Turn on notifications in Android settings', '<span class="badge badge-warn">Blocked</span>'],
+    unsupported: ['Not available in this browser', '<span class="badge badge-neutral">Unavailable</span>'],
+  }[status];
+  const row = item('reminders-toggle', 'bell', 'Bill reminders', sub, badge);
+  if (status !== 'on') return row;
+  return row + `<button type="button" class="row" data-action="reminders-test">
+      <span class="h-9 w-9 shrink-0"></span>
+      <span class="min-w-0 flex-1 text-[13.5px] font-medium text-indigo-600 dark:text-indigo-400">Send a test reminder now</span></button>`;
+}
+
 function settingsSection() {
   const s = state.settings;
   const persisted = state.persisted;
@@ -1641,6 +1658,7 @@ function settingsSection() {
           <div class="rail flex flex-1 gap-1.5 overflow-x-auto">${['₱', '$', '€', '£', '¥', '₹', 'RM', 'S$'].map((c) => `<button type="button" class="chip h-11 px-3 ${c === s.currency ? 'chip-on' : ''}" data-action="currency" data-value="${esc(c)}">${esc(c)}</button>`).join('')}</div></div></div>
     </div>
     <div class="card mt-2 p-1.5">
+      ${remindersRow(item)}
       ${item('categories-manage', 'layers', 'Categories', `${state.categories.length} categories`)}
       ${item('templates-manage', 'bolt', 'Quick-add buttons', `${state.templates.length} saved`)}
     </div>
@@ -2853,6 +2871,65 @@ async function checkStorage(request = false) {
 }
 
 /* =====================================================================
+   Bill reminders: a daily local notification with no server.
+   sw.js does the check when Chrome wakes it (periodic background sync);
+   this side asks for permission and registers or removes the daily wake-up.
+   ===================================================================== */
+const REMINDER_TAG = 'pitaka-due-reminder';
+const remindersSupported = () => 'serviceWorker' in navigator && 'Notification' in window && 'periodicSync' in (window.ServiceWorkerRegistration?.prototype || {});
+
+async function periodicSyncAllowed() {
+  try { return (await navigator.permissions.query({ name: 'periodic-background-sync' })).state === 'granted'; }
+  catch (_) { return false; }
+}
+
+/** Refresh state.reminderStatus: unsupported | blocked | not-installed | on | off. */
+async function checkReminders() {
+  if (!remindersSupported()) { state.reminderStatus = 'unsupported'; return; }
+  if (Notification.permission === 'denied') { state.reminderStatus = 'blocked'; return; }
+  if (!state.settings.reminders) { state.reminderStatus = 'off'; return; }
+  if (!(await periodicSyncAllowed())) { state.reminderStatus = 'not-installed'; return; }
+  try {
+    // Registering again is harmless and restores the wake-up after a reinstall or a restored backup.
+    const reg = await navigator.serviceWorker.ready;
+    await reg.periodicSync.register(REMINDER_TAG, { minInterval: 12 * 60 * 60 * 1000 });
+    state.reminderStatus = Notification.permission === 'granted' ? 'on' : 'off';
+  } catch (_) { state.reminderStatus = 'not-installed'; }
+}
+
+async function toggleReminders() {
+  // 'off' with the setting still on means Android reset the permission: turn it back on instead.
+  if (state.settings.reminders && state.reminderStatus !== 'off') {
+    await setSetting('reminders', false);
+    try { await (await navigator.serviceWorker.ready).periodicSync.unregister(REMINDER_TAG); } catch (_) { /* not registered */ }
+    await checkReminders(); renderView();
+    toast('Bill reminders off');
+    return;
+  }
+  if (!remindersSupported()) { toast('Reminders need Chrome on Android', { tone: 'warn' }); return; }
+  const permission = await Notification.requestPermission();
+  if (permission !== 'granted') {
+    await checkReminders(); renderView();
+    toast('Notifications were not allowed', { tone: 'warn' });
+    return;
+  }
+  if (!(await periodicSyncAllowed())) {
+    await checkReminders(); renderView();
+    toast('Install Pitaka to the home screen first', { tone: 'warn' });
+    return;
+  }
+  await setSetting('reminders', true);
+  await checkReminders(); renderView();
+  if (state.reminderStatus === 'on') toast('Bill reminders on', { tone: 'success', action: 'Test', onAction: testReminder });
+  else toast('Could not turn on reminders', { tone: 'error' });
+}
+
+async function testReminder() {
+  const reg = await navigator.serviceWorker.ready;
+  reg.active?.postMessage({ type: 'reminder-test' });
+}
+
+/* =====================================================================
    Send to person: QR codes between two copies of Pitaka
    Nothing goes over a network. A "receive" code says who someone is and
    which account they receive into. After sending, the sender shows a
@@ -3545,6 +3622,8 @@ document.addEventListener('click', async (e) => {
     case 'range': ui.range.key = value; renderView(); break;
     case 'trend-mode': ui.trendMode = value; renderView(); break;
     case 'currency': await setSetting('currency', value); render(); toast(`Currency set to ${value}`, { tone: 'success' }); break;
+    case 'reminders-toggle': toggleReminders(); break;
+    case 'reminders-test': testReminder(); break;
     case 'backup-export': exportBackup(); break;
     case 'backup-import': importBackup(); break;
     case 'demo-load': loadDemo(); break;
@@ -3591,6 +3670,7 @@ async function boot() {
     return;
   }
   checkStorage(true).then(() => { if (ui.view === 'insights') renderView(); });
+  checkReminders().then(() => { if (ui.view === 'insights') renderView(); });
 
   // Re-check due bills when the app returns to the foreground on a new day.
   let lastDay = todayYmd();
@@ -3610,6 +3690,8 @@ if ('serviceWorker' in navigator && location.protocol !== 'file:') {
     if (!hadController) return; // first install, nothing to update
     toast('A new version of Pitaka is ready.', { action: 'Reload', onAction: () => location.reload(), duration: 12000 });
   });
+  // Tapping a bill reminder while Pitaka is open brings up the due list on Home.
+  navigator.serviceWorker.addEventListener('message', (e) => { if (e.data?.type === 'show-home') go('home'); });
   window.addEventListener('load', () => {
     navigator.serviceWorker.register('./sw.js').catch((err) => console.warn('Service worker not registered:', err));
   });

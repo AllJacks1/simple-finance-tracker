@@ -1,5 +1,5 @@
 /* Pitaka service worker: precache on install, stale-while-revalidate at runtime. */
-const VERSION = 'pitaka-v2';
+const VERSION = 'pitaka-v3';
 const CACHE = `pitaka-cache-${VERSION}`;
 
 const CORE = ['./', './index.html', './manifest.json'];
@@ -93,6 +93,182 @@ async function staleWhileRevalidate(event, request, cacheKey) {
   }
   return new Response('Offline', { status: 503, statusText: 'Offline' });
 }
+
+/* ---------------------------------------------------------------------
+   Bill reminders, with no server.
+   Chrome wakes this worker about once a day through periodic background
+   sync, even when the app is closed. It reads the bills from the phone's
+   own database (read only) and shows a local notification. Timing is
+   Chrome's choice, so this is a daily digest, not an alarm.
+   --------------------------------------------------------------------- */
+const REMINDER_TAG = 'pitaka-due-reminder';
+const REMINDER_WINDOW_DAYS = 3;
+// Outside these hours the notification still appears, but without sound or vibration.
+const QUIET_FROM = 21, QUIET_UNTIL = 7;
+// Reminder bookkeeping lives in its own cache so this worker never writes to the finance database.
+const REMINDER_STATE = 'pitaka-reminder-state';
+const REMINDER_STATE_KEY = './__reminder-state';
+
+const pad2 = (n) => String(n).padStart(2, '0');
+const ymdOf = (d) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+const parseYmdStr = (s) => { const [y, m, d] = String(s).slice(0, 10).split('-').map(Number); return new Date(y, (m || 1) - 1, d || 1); };
+const dayStart = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate());
+const daysBetween = (from, to) => Math.round((dayStart(to) - dayStart(from)) / 86400000);
+const daysIn = (y, m) => new Date(y, m + 1, 0).getDate();
+function nextDayOfMonth(day, from) {
+  const f = dayStart(from);
+  let y = f.getFullYear(), m = f.getMonth();
+  let d = new Date(y, m, Math.min(day, daysIn(y, m)));
+  if (d < f) { m += 1; if (m > 11) { m = 0; y += 1; } d = new Date(y, m, Math.min(day, daysIn(y, m))); }
+  return d;
+}
+const amountFormat = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+/** Read the stores the reminder needs. Never creates or upgrades the database. */
+function readFinanceData() {
+  return new Promise((resolve) => {
+    const req = indexedDB.open('pitaka-finance');
+    // No database yet (the app has never run): cancel, so nothing is created here.
+    req.onupgradeneeded = () => req.transaction.abort();
+    req.onerror = () => resolve(null);
+    req.onblocked = () => resolve(null);
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onversionchange = () => db.close();
+      const names = ['settings', 'recurring', 'accounts'];
+      if (!names.every((n) => db.objectStoreNames.contains(n))) { db.close(); resolve(null); return; }
+      const t = db.transaction(names);
+      const out = {};
+      for (const n of names) {
+        const r = t.objectStore(n).getAll();
+        r.onsuccess = () => { out[n] = r.result; };
+      }
+      t.oncomplete = () => { db.close(); resolve(out); };
+      t.onerror = t.onabort = () => { db.close(); resolve(null); };
+    };
+  });
+}
+
+/**
+ * Bills and card payments that are overdue or due within the window. Mirrors upcomingItems() in index.html,
+ * minus income (nothing to pay) and auto-logged items (nothing to do).
+ */
+function dueItems(data, now) {
+  const items = [];
+  for (const r of data.recurring) {
+    if (r.autoLog || r.type === 'income' || !r.nextDueDate) continue;
+    const n = daysBetween(now, parseYmdStr(r.nextDueDate));
+    if (n <= REMINDER_WINDOW_DAYS) items.push({ name: r.title, amount: r.amount, n });
+  }
+  for (const a of data.accounts) {
+    if (a.type !== 'credit_card' || !a.dueDay || !(a.balance > 0)) continue;
+    const hasPayment = data.recurring.some((r) => r.type === 'transfer' && r.toAccountId === a.id && r.nextDueDate
+      && daysBetween(now, parseYmdStr(r.nextDueDate)) <= REMINDER_WINDOW_DAYS);
+    if (hasPayment) continue;
+    const n = daysBetween(now, nextDayOfMonth(a.dueDay, now));
+    if (n <= REMINDER_WINDOW_DAYS) items.push({ name: `${a.name} payment`, amount: a.balance, n });
+  }
+  return items.sort((x, y) => x.n - y.n);
+}
+
+const whenText = (n) => (n < 0 ? `${-n}d overdue` : n === 0 ? 'today' : n === 1 ? 'tomorrow' : `in ${n} days`);
+
+function reminderText(items, currency) {
+  const overdue = items.filter((i) => i.n < 0).length;
+  const dueToday = items.filter((i) => i.n === 0).length;
+  let title;
+  if (items.length === 1) {
+    const i = items[0];
+    title = i.n < 0 ? `${i.name} is overdue` : `${i.name} due ${whenText(i.n)}`;
+  } else if (overdue === items.length) title = `${overdue} bills overdue`;
+  else if (overdue) title = `${overdue} overdue, ${items.length - overdue} coming up`;
+  else if (dueToday) title = `${dueToday} due today, ${items.length - dueToday} coming up`;
+  else title = `${items.length} bills due soon`;
+  const lines = items.slice(0, 4).map((i) => `${i.name} · ${currency}${amountFormat.format(Math.abs(i.amount))} · ${whenText(i.n)}`);
+  if (items.length > 4) lines.push(`+${items.length - 4} more`);
+  return { title, body: lines.join('\n') };
+}
+
+async function reminderIcon() {
+  try {
+    const res = (await caches.match('./manifest.json')) || (await fetch('./manifest.json'));
+    const m = await res.json();
+    return (m.icons || []).find((i) => i.sizes === '192x192' && (i.purpose || 'any').includes('any'))?.src;
+  } catch (_) { return undefined; }
+}
+
+async function readReminderState() {
+  try {
+    const res = await (await caches.open(REMINDER_STATE)).match(REMINDER_STATE_KEY);
+    return res ? await res.json() : {};
+  } catch (_) { return {}; }
+}
+async function writeReminderState(s) {
+  const cache = await caches.open(REMINDER_STATE);
+  await cache.put(REMINDER_STATE_KEY, new Response(JSON.stringify(s), { headers: { 'Content-Type': 'application/json' } }));
+}
+
+/**
+ * Show today's reminder. At most one a day; `test` skips that limit and
+ * also confirms when nothing is due, so the person can see it works.
+ */
+async function checkDueReminders({ test = false } = {}) {
+  const data = await readFinanceData();
+  if (!data) return;
+  const settings = Object.fromEntries(data.settings.map((r) => [r.key, r.value]));
+  if (!test && !settings.reminders) return;
+  if (self.Notification?.permission !== 'granted') return;
+
+  const now = new Date();
+  const today = ymdOf(now);
+  const items = dueItems(data, now);
+  const state = await readReminderState();
+  if (!test && state.lastShown === today) return;
+
+  if (!items.length) {
+    // Clear yesterday's digest so it does not linger once the bills are paid.
+    (await self.registration.getNotifications({ tag: REMINDER_TAG })).forEach((n) => n.close());
+    if (!test) return;
+  }
+  const { title, body } = items.length
+    ? reminderText(items, settings.currency || '₱')
+    : { title: 'Reminders are on', body: `Nothing is due in the next ${REMINDER_WINDOW_DAYS} days.` };
+  const hour = now.getHours();
+  await self.registration.showNotification(title, {
+    body,
+    tag: REMINDER_TAG,
+    renotify: true,
+    silent: !test && (hour >= QUIET_FROM || hour < QUIET_UNTIL),
+    icon: await reminderIcon(),
+    data: { url: self.registration.scope },
+  });
+  if (!test) await writeReminderState({ ...state, lastShown: today });
+}
+
+self.addEventListener('periodicsync', (event) => {
+  if (event.tag === REMINDER_TAG) event.waitUntil(checkDueReminders());
+});
+
+self.addEventListener('message', (event) => {
+  if (event.data?.type === 'reminder-test') event.waitUntil(checkDueReminders({ test: true }));
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  event.waitUntil(
+    (async () => {
+      const url = event.notification.data?.url || self.registration.scope;
+      const wins = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+      const open = wins.find((w) => w.url.startsWith(self.registration.scope));
+      if (open) {
+        await open.focus();
+        open.postMessage({ type: 'show-home' });
+      } else {
+        await self.clients.openWindow(url);
+      }
+    })(),
+  );
+});
 
 self.addEventListener('fetch', (event) => {
   const { request } = event;

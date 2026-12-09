@@ -584,6 +584,7 @@ function budgetStatus(b) {
 const TONE_BAR = { good: 'bg-emerald-500', warn: 'bg-amber-500', bad: 'bg-rose-500', accent: 'bg-indigo-500', neutral: 'bg-zinc-400' };
 
 function advanceDate(s, frequency, anchorDay) {
+  if (frequency === 'once') return null;
   const d = parseYmd(s);
   if (frequency === 'weekly') return ymd(addDays(d, 7));
   const day = anchorDay || d.getDate();
@@ -634,7 +635,7 @@ async function processRecurring() {
     const txs = [];
     let next = r.nextDueDate;
     let guard = 0;
-    while (next <= today && guard++ < 60) {
+    while (next && next <= today && guard++ < 60) {
       const t = txFromRecurring(r, next);
       applyTx(accMap, t, 1);
       txs.push(t);
@@ -644,7 +645,7 @@ async function processRecurring() {
     await FinanceDB.run(['transactions', 'accounts', 'recurring'], 'readwrite', (s) => {
       txs.forEach((t) => s.transactions.put(t));
       accMap.forEach((a) => s.accounts.put(a));
-      s.recurring.put(updated);
+      if (next) s.recurring.put(updated); else s.recurring.delete(r.id); // one-time bill is done
     });
     created += txs.length;
     await loadState();
@@ -1404,7 +1405,7 @@ function mountTransactionsView() {
    View: Plan (budgets, bills and cards, sinking funds)
    ===================================================================== */
 const PERIOD_LABEL = { daily: 'Today', weekly: 'This week', monthly: 'This month' };
-const FREQ_LABEL = { weekly: 'Weekly', monthly: 'Monthly', yearly: 'Yearly' };
+const FREQ_LABEL = { once: 'One-time', weekly: 'Weekly', monthly: 'Monthly', yearly: 'Yearly' };
 
 function viewPlan() {
   return budgetsSection() + billsSection() + fundsSection();
@@ -1418,12 +1419,12 @@ function budgetsSection() {
     const name = b.categoryId === 'overall' ? 'All spending' : catOf(b.categoryId).name;
     const c = b.categoryId === 'overall' ? { icon: 'wallet', color: '#6366F1' } : catOf(b.categoryId);
     const status = s.remaining >= 0
-      ? `<span class="font-semibold text-zinc-900 dark:text-zinc-50">${money(s.remaining)}</span> left${b.period !== 'daily' ? ` · ${money(s.perDay)}/day for ${s.daysLeft} ${s.daysLeft === 1 ? 'day' : 'days'}` : ''}`
+      ? `<span class="font-semibold text-zinc-900 dark:text-zinc-50">${money(s.remaining)}</span> left${b.period !== 'daily' ? ` · ${money(s.perDay)}/day for the ${s.daysLeft === 1 ? 'last day' : `${s.daysLeft} days left`}` : ''}`
       : `<span class="font-semibold text-rose-600 dark:text-rose-400">${money(-s.remaining)} over</span>`;
     return `<button type="button" class="card press block w-full select-none p-4 text-left outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/60" data-action="budget-open" data-id="${b.id}">
       <div class="flex items-center gap-3">
         ${iconBubble(c.icon, c.color, 'h-9 w-9', 'h-4 w-4')}
-        <div class="min-w-0 flex-1"><div class="truncate text-[15px] font-medium">${esc(name)}</div><div class="muted text-[12px]">${PERIOD_LABEL[b.period]}</div></div>
+        <div class="min-w-0 flex-1"><div class="truncate text-[15px] font-medium">${esc(name)}</div><div class="muted text-[12px]">${PERIOD_LABEL[b.period]}${b.period === 'weekly' ? ` · ${fmtDate(s.start)} – ${fmtDate(addDays(s.end, -1))}` : ''}</div></div>
         <div class="text-right"><div class="text-[14px] font-semibold">${money(s.spent)}</div><div class="muted text-[12px]">of ${money(b.amount)}</div></div>
       </div>
       ${progressBar(s.pct, s.tone, 'mt-3')}
@@ -1478,7 +1479,7 @@ function billsSection() {
 
   return `${sectionHead('Bills and cards', `<button type="button" class="btn btn-ghost btn-sm -mr-2" data-action="recurring-new">${icon('plus', 'h-4 w-4')}New bill</button>`)}
     ${cards ? `<div class="mb-2 space-y-2">${cards}</div>` : ''}
-    ${rows ? `<div class="card p-1.5">${rows}</div>` : `<div class="card">${emptyState({ art: 'calendar', title: 'No recurring bills', text: 'Add rent, subscriptions or salary. Auto-log items record themselves on their due date.', actions: `<button type="button" class="btn btn-primary" data-action="recurring-new">${icon('plus', 'h-4 w-4')}Add a bill</button>` })}</div>`}`;
+    ${rows ? `<div class="card p-1.5">${rows}</div>` : `<div class="card">${emptyState({ art: 'calendar', title: 'No bills yet', text: 'Add rent, subscriptions, salary or a one-time bill. Auto-log items record themselves on their due date.', actions: `<button type="button" class="btn btn-primary" data-action="recurring-new">${icon('plus', 'h-4 w-4')}Add a bill</button>` })}</div>`}`;
 }
 
 function goalPace(g) {
@@ -2193,7 +2194,7 @@ function openTransactionDetail(t) {
         ${t.type !== 'transfer' && t.type !== 'loan' && !t.splits?.length ? line('Category', esc(catOf(t.categoryId).name)) : ''}
         ${line('Date', `${relDay(when)}, ${fmtTime(when)}`)}
         ${t.note ? line('Note', `<span class="selectable break-words">${esc(t.note)}</span>`) : ''}
-        ${t.recurringId ? line('Source', 'Recurring bill') : ''}
+        ${t.recurringId ? line('Source', 'Bill') : ''}
       </div>
       ${splits}
       ${t.receiptImage ? `<div class="mt-4"><span class="label">Receipt</span><button type="button" class="press block w-full overflow-hidden rounded-2xl border border-zinc-200/70 outline-none dark:border-zinc-800/80" data-receipt><img src="${t.receiptImage}" alt="Receipt photo" class="max-h-56 w-full object-cover" /></button></div>` : ''}
@@ -2368,7 +2369,7 @@ function openRecurringForm(existing = null) {
     ? { ...existing, amount: String(existing.amount) }
     : { title: '', type: 'expense', amount: '', categoryId: '', accountId: state.accounts[0].id, toAccountId: '', frequency: 'monthly', nextDueDate: todayYmd(), autoLog: false };
   openSheet({
-    title: existing ? 'Edit recurring' : 'New recurring bill',
+    title: existing ? 'Edit bill' : 'New bill',
     focus: existing ? null : '#r-title',
     body: `<form id="r-form" novalidate autocomplete="off"><div id="r-body"></div></form>`,
     mount(el, layer) {
@@ -2386,9 +2387,9 @@ function openRecurringForm(existing = null) {
           <label class="mt-4 block"><span class="label">Name</span><input id="r-title" class="field" maxlength="60" placeholder="e.g. Rent, Internet, Salary" value="${esc(f.title)}" /></label>
           <div class="mt-3 grid grid-cols-2 gap-3">
             <label><span class="label">Amount</span><input id="r-amount" class="field font-semibold" inputmode="decimal" placeholder="0.00" value="${esc(f.amount)}" /></label>
-            <label><span class="label">Next due</span><input id="r-date" type="date" class="field" value="${esc(f.nextDueDate)}" /></label>
+            <label><span class="label">${f.frequency === 'once' ? 'Due date' : 'Next due'}</span><input id="r-date" type="date" class="field" value="${esc(f.nextDueDate)}" /></label>
           </div>
-          <div class="mt-4"><span class="label">Repeats</span>${seg('r-freq', [['weekly', 'Weekly'], ['monthly', 'Monthly'], ['yearly', 'Yearly']], f.frequency)}</div>
+          <div class="mt-4"><span class="label">Repeats</span>${seg('r-freq', [['once', 'Once'], ['weekly', 'Weekly'], ['monthly', 'Monthly'], ['yearly', 'Yearly']], f.frequency)}</div>
           ${f.type !== 'transfer' ? `<label class="mt-4 block"><span class="label">Category</span><select id="r-cat" class="field">${categoryOptions(f.type === 'income' ? 'income' : 'expense', f.categoryId, 'Choose category')}</select></label>` : ''}
           <label class="mt-3 block"><span class="label">${f.type === 'income' ? 'Received into' : f.type === 'transfer' ? 'From' : 'Paid from'}</span><select id="r-account" class="field">${accountOptions(f.accountId)}</select></label>
           ${f.type === 'transfer' ? `<label class="mt-3 block"><span class="label">To</span><select id="r-to" class="field">${accountOptions(f.toAccountId, { placeholder: 'Choose account' })}</select></label>` : ''}
@@ -2398,8 +2399,8 @@ function openRecurringForm(existing = null) {
           </button>
           ${existing ? `<button type="button" class="btn btn-secondary mt-5 w-full" id="r-ics">${icon('calPlus', 'h-4 w-4')}Add reminder to phone calendar</button>` : ''}
           <div class="mt-6 flex gap-2">
-            ${existing ? `<button type="button" class="btn btn-danger w-12 px-0" id="r-delete" aria-label="Delete recurring">${icon('trash', 'h-4 w-4')}</button>` : ''}
-            ${existing ? `<button type="button" class="btn btn-secondary" id="r-skip">Skip once</button>` : ''}
+            ${existing ? `<button type="button" class="btn btn-danger w-12 px-0" id="r-delete" aria-label="Delete bill">${icon('trash', 'h-4 w-4')}</button>` : ''}
+            ${existing && existing.frequency !== 'once' ? `<button type="button" class="btn btn-secondary" id="r-skip">Skip once</button>` : ''}
             <button type="submit" class="btn btn-primary flex-1">${existing ? 'Save' : 'Add'}</button></div>`;
         host.querySelectorAll('[data-seg="r-type"]').forEach((b) => b.onclick = () => { sync(); if ((f.type === 'income') !== (b.dataset.value === 'income')) f.categoryId = ''; f.type = b.dataset.value; draw(); });
         host.querySelectorAll('[data-seg="r-freq"]').forEach((b) => b.onclick = () => { sync(); f.frequency = b.dataset.value; draw(); });
@@ -2412,7 +2413,7 @@ function openRecurringForm(existing = null) {
         });
         host.querySelector('#r-delete')?.addEventListener('click', async () => {
           await FinanceDB.delete('recurring', existing.id); await loadState(); layer.close(); render();
-          toast('Recurring bill deleted', { action: 'Undo', onAction: async () => { await FinanceDB.put('recurring', existing); await loadState(); render(); } });
+          toast('Bill deleted', { action: 'Undo', onAction: async () => { await FinanceDB.put('recurring', existing); await loadState(); render(); } });
         });
       };
       el.querySelector('#r-form').addEventListener('submit', async (e) => {
@@ -2423,6 +2424,7 @@ function openRecurringForm(existing = null) {
           : f.type !== 'transfer' && !f.categoryId ? 'Choose a category.'
           : f.type === 'transfer' && (!f.toAccountId || f.toAccountId === f.accountId) ? 'Choose a different account to transfer to.' : '';
         if (problem) { toast(problem, { tone: 'warn' }); return; }
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(f.nextDueDate || '')) { toast('Choose a due date.', { tone: 'warn' }); return; }
         const r = {
           ...(existing || { id: uid(), createdAt: new Date().toISOString() }),
           title: f.title.trim(), type: f.type, amount,
@@ -2435,7 +2437,7 @@ function openRecurringForm(existing = null) {
         await loadState();
         const logged = await processRecurring();
         layer.close(); render();
-        toast(logged ? `Saved and logged ${logged} due ${logged === 1 ? 'payment' : 'payments'}` : existing ? 'Recurring bill updated' : 'Recurring bill added', { tone: 'success' });
+        toast(logged ? `Saved and logged ${logged} due ${logged === 1 ? 'payment' : 'payments'}` : existing ? 'Bill updated' : 'Bill added', { tone: 'success' });
       });
       draw();
     },
@@ -2457,10 +2459,11 @@ async function logRecurringNow(r) {
   applyTx(accMap, t, 1);
   try {
     await FinanceDB.run(['transactions', 'accounts', 'recurring'], 'readwrite', (s) => {
-      s.transactions.put(t); accMap.forEach((a) => s.accounts.put(a)); s.recurring.put(updated);
+      s.transactions.put(t); accMap.forEach((a) => s.accounts.put(a));
+      if (updated.nextDueDate) s.recurring.put(updated); else s.recurring.delete(r.id); // one-time bill is done
     });
     await loadState(); render();
-    toast(`${r.title} logged · next ${fmtDate(parseYmd(updated.nextDueDate))}`, {
+    toast(updated.nextDueDate ? `${r.title} logged · next ${fmtDate(parseYmd(updated.nextDueDate))}` : `${r.title} logged`, {
       tone: 'success', action: 'Undo',
       onAction: async () => { await deleteTransaction(t); await FinanceDB.put('recurring', r); await loadState(); render(); },
     });
@@ -2712,12 +2715,12 @@ function monthlyRule(day) {
 }
 
 function downloadRecurringIcs(r) {
-  const freq = { weekly: 'FREQ=WEEKLY', monthly: monthlyRule(r.dueDay || parseYmd(r.nextDueDate).getDate()), yearly: 'FREQ=YEARLY' }[r.frequency];
+  const freq = { once: null, weekly: 'FREQ=WEEKLY', monthly: monthlyRule(r.dueDay || parseYmd(r.nextDueDate).getDate()), yearly: 'FREQ=YEARLY' }[r.frequency];
   const verb = r.type === 'income' ? 'Expected' : r.type === 'transfer' ? 'Transfer' : 'Due';
   downloadFile(`${slug(r.title)}-reminder.ics`, buildIcs({
     uidKey: `recurring-${r.id}`,
     title: `${r.title} · ${money(r.amount)}`,
-    description: `${verb}: ${money(r.amount)} (${FREQ_LABEL[r.frequency].toLowerCase()}). From Pitaka.`,
+    description: `${verb}: ${money(r.amount)} (${(FREQ_LABEL[r.frequency] || '').toLowerCase()}). From Pitaka.`,
     startYmd: r.nextDueDate,
     rrule: freq,
   }), 'text/calendar');

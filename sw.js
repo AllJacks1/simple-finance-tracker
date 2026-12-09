@@ -1,5 +1,5 @@
 /* Pitaka service worker: precache on install, stale-while-revalidate at runtime. */
-const VERSION = 'pitaka-v5';
+const VERSION = 'pitaka-v6';
 const CACHE = `pitaka-cache-${VERSION}`;
 
 const CORE = ['./', './index.html', './manifest.json'];

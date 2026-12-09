@@ -1,5 +1,5 @@
 /* Pitaka service worker: precache on install, stale-while-revalidate at runtime. */
-const VERSION = 'pitaka-v9';
+const VERSION = 'pitaka-v10';
 const CACHE = `pitaka-cache-${VERSION}`;
 
 // Icons are real files, not data URLs, so Chrome on Android can install a full app (WebAPK) instead of a shortcut.

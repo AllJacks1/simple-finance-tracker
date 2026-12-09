@@ -1,0 +1,13 @@
+{
+  // Static site served as a Cloudflare Worker with assets only (no Worker script).
+  // The name must stay the Worker's name in the Cloudflare dashboard.
+  "name": "simple-finance-tracker",
+  "compatibility_date": "2026-12-09",
+  "assets": {
+    // The app lives at the repo root. Files that must not be served are listed in .assetsignore.
+    "directory": "."
+  },
+  // Required by `npx wrangler preview`, which Workers Builds runs for non-production branches.
+  // Empty means previews use the same settings as production.
+  "previews": {}
+}

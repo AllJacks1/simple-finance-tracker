@@ -172,7 +172,7 @@
   <div id="toasts" class="toast-pos pointer-events-none fixed inset-x-0 z-[70] mx-auto flex max-w-md flex-col items-center gap-2 px-5" role="status" aria-live="polite"></div>
   <input id="file-receipt" type="file" accept="image/*" capture="environment" class="hidden" />
   <input id="file-receipt-gallery" type="file" accept="image/*" class="hidden" />
-  <input id="file-import" type="file" accept="application/json,.json" class="hidden" />
+  <input id="file-import" type="file" accept="application/json,.json,text/plain,.txt" class="hidden" />
 
 <script>
 'use strict';
@@ -311,6 +311,9 @@ const ICONS = {
   scan: '<path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><path d="M7 12h10"/>',
   users: '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
   send: '<path d="M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z"/><path d="m21.854 2.147-10.94 10.939"/>',
+  share: '<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.59 13.51 6.83 3.98"/><path d="m15.41 6.51-6.82 3.98"/>',
+  scale: '<path d="m16 16 3-8 3 8c-.87.65-1.92 1-3 1s-2.13-.35-3-1Z"/><path d="m2 16 3-8 3 8c-.87.65-1.92 1-3 1s-2.13-.35-3-1Z"/><path d="M7 21h10"/><path d="M12 3v18"/><path d="M3 7h2c2 0 5-1 7-2 2 1 5 2 7 2h2"/>',
+  copy: '<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
 };
 function icon(name, cls = 'h-5 w-5') {
   return `<svg class="${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ICONS.dots}</svg>`;
@@ -508,6 +511,27 @@ function applyTx(accMap, t, sign) {
   else if (t.type === 'income') move(t.accountId, 'in');
   else if (t.type === 'transfer') { move(t.accountId, 'out'); move(t.toAccountId, 'in'); }
   else if (t.type === 'loan') move(t.accountId, t.p2pDir === 'in' ? 'in' : 'out');
+  // A balance adjustment from reconciling: adjDir 'in' means more money (or less card debt).
+  else if (t.type === 'adjust') move(t.accountId, t.adjDir === 'in' ? 'in' : 'out');
+}
+
+/** Money in (+) or out (-) for types that are neither income nor spending. */
+const signedMove = (t) => (t.type === 'loan' ? (t.p2pDir === 'in' ? t.amount : -t.amount) : t.type === 'adjust' ? (t.adjDir === 'in' ? t.amount : -t.amount) : 0);
+
+/**
+ * The adjustment that takes an account from its balance in Pitaka to the one the bank shows.
+ * Balances follow the account's own convention: money held, or debt owed on a card.
+ */
+function adjustmentTx(a, newBalance) {
+  const delta = r2(newBalance - a.balance);
+  if (!delta) return null;
+  const moneyUp = isCard(a) ? delta < 0 : delta > 0;
+  const now = new Date().toISOString();
+  return {
+    id: uid(), type: 'adjust', amount: Math.abs(delta), adjDir: moneyUp ? 'in' : 'out',
+    categoryId: null, accountId: a.id, toAccountId: null, date: now, note: 'Balance adjustment',
+    splits: [], receiptImage: null, recurringId: null, createdAt: now, updatedAt: now,
+  };
 }
 
 function cloneAccounts(ids) {
@@ -570,17 +594,55 @@ function txInRange(start, end) {
 
 function budgetStatus(b) {
   const [start, end] = periodRange(b.period);
-  let spent = 0;
+  const today = startOfDay(new Date()).getTime();
+  const tomorrow = addDays(new Date(today), 1).getTime();
+  let spent = 0, spentToday = 0;
   for (const t of txInRange(start, end)) {
-    for (const p of expenseParts(t)) if (b.categoryId === 'overall' || p.categoryId === b.categoryId) spent += p.amount;
+    const x = new Date(t.date).getTime();
+    for (const p of expenseParts(t)) {
+      if (b.categoryId !== 'overall' && p.categoryId !== b.categoryId) continue;
+      spent += p.amount;
+      if (x >= today && x < tomorrow) spentToday += p.amount;
+    }
   }
   spent = r2(spent);
+  spentToday = r2(spentToday);
   const pct = b.amount > 0 ? (spent / b.amount) * 100 : 0;
   const remaining = r2(b.amount - spent);
+  // Days left in the period, today included.
   const daysLeft = Math.max(1, dayDiff(new Date(), end));
   const perDay = remaining > 0 ? r2(remaining / daysLeft) : 0;
+  // Today's share is fixed at the start of the day (what was left, spread over the days left),
+  // so it does not shrink with each purchase; leftToday is that share minus today's spending.
+  const todayShare = r2(Math.max(0, b.amount - (spent - spentToday)) / daysLeft);
+  const leftToday = r2(todayShare - spentToday);
   const tone = pct >= 100 ? 'bad' : pct >= 75 ? 'warn' : 'good';
-  return { spent, pct, remaining, daysLeft, perDay, tone, start, end };
+  return { spent, pct, remaining, daysLeft, perDay, spentToday, todayShare, leftToday, tone, start, end };
+}
+
+/** Home card: what each budget leaves for today. */
+function todayAllowanceCard() {
+  if (!state.budgets.length) return '';
+  const order = { daily: 0, weekly: 1, monthly: 2 };
+  const list = [...state.budgets].sort((a, b) => (a.categoryId === 'overall' ? -1 : 0) - (b.categoryId === 'overall' ? -1 : 0) || order[a.period] - order[b.period]);
+  const shown = list.slice(0, 4);
+  const rows = shown.map((b) => {
+    const s = budgetStatus(b);
+    const name = b.categoryId === 'overall' ? 'All spending' : catOf(b.categoryId).name;
+    const c = b.categoryId === 'overall' ? { icon: 'wallet', color: '#6366F1' } : catOf(b.categoryId);
+    const periodLeft = b.period === 'daily' ? 'Daily budget' : `${money(Math.max(0, s.remaining), { compact: true })} left · ${s.daysLeft === 1 ? 'last day' : `${s.daysLeft} days`}`;
+    let right;
+    if (s.remaining < 0) right = `<span class="text-[14px] font-semibold text-rose-600 dark:text-rose-400">${money(-s.remaining)} over</span><span class="muted text-[11.5px]">${b.period === 'daily' ? 'today' : `this ${b.period === 'weekly' ? 'week' : 'month'}`}</span>`;
+    else if (s.leftToday < 0) right = `<span class="text-[14px] font-semibold text-amber-600 dark:text-amber-400">${money(-s.leftToday)} over</span><span class="muted text-[11.5px]">today's share</span>`;
+    else right = `<span class="text-[14px] font-semibold">${money(s.leftToday)}</span><span class="muted text-[11.5px]">of ${money(s.todayShare, { compact: true })} today</span>`;
+    return `<button type="button" class="row" data-action="budget-open" data-id="${b.id}">
+      ${iconBubble(c.icon, c.color, 'h-9 w-9', 'h-4 w-4')}
+      <span class="min-w-0 flex-1"><span class="block truncate text-[14.5px] font-medium">${esc(name)}</span><span class="muted block truncate text-[12px]">${periodLeft}</span></span>
+      <span class="flex shrink-0 flex-col items-end">${right}</span>
+    </button>`;
+  }).join('');
+  return `${sectionHead('Left to spend today', `<button type="button" class="btn btn-ghost btn-sm -mr-2" data-action="go" data-view="plan">${list.length > shown.length ? `All ${list.length}` : 'Budgets'}${icon('chevronRight', 'h-4 w-4')}</button>`)}
+    <div class="card p-1.5">${rows}</div>`;
 }
 
 const TONE_BAR = { good: 'bg-emerald-500', warn: 'bg-amber-500', bad: 'bg-rose-500', accent: 'bg-indigo-500', neutral: 'bg-zinc-400' };
@@ -1172,6 +1234,7 @@ function txVisual(t) {
     return { icon: 'handshake', color: '#6366F1', title: t.note || who, sub: `${who} · Loan or repayment · ${accName(t.accountId)}` };
   }
   if (t.type === 'transfer') return { icon: 'swap', color: '#71717A', title: t.note || 'Transfer', sub: `${accName(t.accountId)} → ${accName(t.toAccountId)}` };
+  if (t.type === 'adjust') return { icon: 'scale', color: '#71717A', title: t.note || 'Balance adjustment', sub: `Reconciled · ${accName(t.accountId)}` };
   if (t.splits?.length) return { icon: 'split', color: '#6366F1', title: t.note || 'Split purchase', sub: `${t.splits.length} categories · ${accName(t.accountId)}` };
   const c = catOf(t.categoryId);
   if (t.peerId) {
@@ -1185,7 +1248,7 @@ function amountHtml(t, cls = 'text-[15px]') {
   if (t.type === 'income') return `<span class="${cls} font-semibold text-emerald-600 dark:text-emerald-400">${money(t.amount, { sign: true })}</span>`;
   if (t.type === 'transfer') return `<span class="${cls} font-semibold text-zinc-500 dark:text-zinc-400">${money(t.amount)}</span>`;
   // Loans move money but are neither income nor spending: signed, in the neutral tone.
-  if (t.type === 'loan') return `<span class="${cls} font-semibold text-zinc-500 dark:text-zinc-400">${money(t.p2pDir === 'in' ? t.amount : -t.amount, { sign: true })}</span>`;
+  if (t.type === 'loan' || t.type === 'adjust') return `<span class="${cls} font-semibold text-zinc-500 dark:text-zinc-400">${money(signedMove(t), { sign: true })}</span>`;
   return `<span class="${cls} font-semibold text-zinc-900 dark:text-zinc-50">${money(-t.amount)}</span>`;
 }
 
@@ -1301,7 +1364,7 @@ function viewHome() {
     })}</div>
     <p class="muted mt-4 px-2 text-center text-[12.5px] leading-relaxed">No sign-up, no server. Back up any time from Insights → Data.</p>`;
   }
-  return heroCard() + accountsRail() + quickAddRail() + peopleCard() + upcomingCard() + recentCard();
+  return heroCard() + backupNudgeCard() + todayAllowanceCard() + accountsRail() + quickAddRail() + peopleCard() + upcomingCard() + recentCard();
 }
 
 function heroCard() {
@@ -1467,7 +1530,7 @@ function filteredTransactions() {
       if (t.categoryId !== f.categoryId && !inSplit) return false;
     }
     if (q) {
-      const hay = [t.note, t.peerId ? peerNameOf(t) : '', t.type === 'loan' ? 'loan' : catOf(t.categoryId).name, accName(t.accountId), t.toAccountId ? accName(t.toAccountId) : '', String(t.amount), nf.format(t.amount),
+      const hay = [t.note, t.peerId ? peerNameOf(t) : '', t.type === 'loan' ? 'loan' : t.type === 'adjust' ? 'adjustment reconcile' : catOf(t.categoryId).name, accName(t.accountId), t.toAccountId ? accName(t.toAccountId) : '', String(t.amount), nf.format(t.amount),
         ...(t.splits || []).flatMap((s) => [s.note, catOf(s.categoryId).name])].join(' ').toLowerCase();
       if (!hay.includes(q)) return false;
     }
@@ -1478,6 +1541,7 @@ function filteredTransactions() {
 function viewTransactions() {
   const f = ui.txFilter;
   const types = [['all', 'All'], ['expense', 'Expenses'], ['income', 'Income'], ['transfer', 'Transfers'], ['loan', 'Loans']];
+  if (f.type === 'adjust' || state.transactions.some((t) => t.type === 'adjust')) types.push(['adjust', 'Adjustments']);
   const catSel = f.categoryId ? catOf(f.categoryId).name : 'Category';
   const accSel = f.accountId ? accName(f.accountId) : 'Account';
   return `
@@ -1516,10 +1580,12 @@ function renderTxList() {
     return;
   }
   let inc = 0, out = 0;
-  const loansOnly = ui.txFilter.type === 'loan';
+  // Loans and adjustments are neither income nor spending, so they only count when filtered to on their own.
+  const movesOnly = ui.txFilter.type === 'loan' || ui.txFilter.type === 'adjust';
   list.forEach((t) => {
-    if (t.type === 'income' || (loansOnly && t.type === 'loan' && t.p2pDir === 'in')) inc += t.amount;
-    if (t.type === 'expense' || (loansOnly && t.type === 'loan' && t.p2pDir !== 'in')) out += t.amount;
+    const m = movesOnly ? signedMove(t) : 0;
+    if (t.type === 'income' || m > 0) inc += t.amount;
+    if (t.type === 'expense' || m < 0) out += t.amount;
   });
   const shown = list.slice(0, ui.txLimit);
   const groups = new Map();
@@ -1576,9 +1642,14 @@ function budgetsSection() {
     const s = budgetStatus(b);
     const name = b.categoryId === 'overall' ? 'All spending' : catOf(b.categoryId).name;
     const c = b.categoryId === 'overall' ? { icon: 'wallet', color: '#6366F1' } : catOf(b.categoryId);
-    const status = s.remaining >= 0
-      ? `<span class="font-semibold text-zinc-900 dark:text-zinc-50">${money(s.remaining)}</span> left${b.period !== 'daily' ? ` · ${money(s.perDay)}/day for the ${s.daysLeft === 1 ? 'last day' : `${s.daysLeft} days left`}` : ''}`
-      : `<span class="font-semibold text-rose-600 dark:text-rose-400">${money(-s.remaining)} over</span>`;
+    const daysText = s.daysLeft === 1 ? 'the last day' : `${s.daysLeft} days`;
+    const status = s.remaining < 0
+      ? `<span class="font-semibold text-rose-600 dark:text-rose-400">${money(-s.remaining)} over</span>`
+      : b.period === 'daily'
+        ? `<span class="font-semibold text-zinc-900 dark:text-zinc-50">${money(s.remaining)}</span> left today`
+        : s.leftToday >= 0
+          ? `<span class="font-semibold text-zinc-900 dark:text-zinc-50">${money(s.leftToday)}</span> left today · ${money(s.remaining)} for ${daysText}`
+          : `<span class="font-semibold text-amber-600 dark:text-amber-400">${money(-s.leftToday)}</span> over today · ${money(s.remaining)} left`;
     return `<button type="button" class="card press block w-full select-none p-4 text-left outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/60" data-action="budget-open" data-id="${b.id}">
       <div class="flex items-center gap-3">
         ${iconBubble(c.icon, c.color, 'h-9 w-9', 'h-4 w-4')}
@@ -1816,6 +1887,7 @@ function settingsSection() {
   const s = state.settings;
   const persisted = state.persisted;
   const est = state.storageEstimate;
+  const backupSt = backupStatus();
   const usage = est ? `${(est.usage / 1048576).toFixed(1)} MB used` : '';
   const badge = persisted === true
     ? `<span class="badge badge-good">${icon('shield', 'h-3 w-3')}Protected</span>`
@@ -1843,7 +1915,7 @@ function settingsSection() {
         <span class="min-w-0 flex-1"><span class="block text-[14.5px] font-medium">Storage protection</span>
           <span class="muted block text-[12px]">${persisted ? 'Android will not clear this data to free space' : 'Install the app to the home screen to protect it'}${usage ? ` · <span class="font-mono text-[11px]">${usage}</span>` : ''}</span></span>${badge}
       </div>
-      ${item('backup-export', 'download', 'Back up to file', 'Everything, as a JSON file')}
+      ${item('backup-export', 'share', 'Back up now', `${backupAgo(backupSt)}${backupSt.changed ? ` · ${backupSt.changed} new ${backupSt.changed === 1 ? 'change' : 'changes'}` : ''}`, backupSt.due ? `<span class="badge badge-warn">Due</span>` : undefined)}
       ${item('backup-import', 'upload', 'Restore from backup', 'Replaces the data on this phone')}
       ${item('csv-export-all', 'table', 'Export transactions', 'CSV for Excel or Google Sheets')}
     </div>
@@ -1963,7 +2035,7 @@ function mountCharts() {
     } else {
       // Walk back from today's net worth, undoing each later transaction's effect.
       const current = totals().netWorth;
-      const effect = (t) => (t.type === 'income' ? t.amount : t.type === 'expense' ? -t.amount : t.type === 'loan' ? (t.p2pDir === 'in' ? t.amount : -t.amount) : 0);
+      const effect = (t) => (t.type === 'income' ? t.amount : t.type === 'expense' ? -t.amount : signedMove(t));
       data = points.map((p) => {
         const later = state.transactions.filter((t) => new Date(t.date) >= p.end).reduce((s, t) => s + effect(t), 0);
         return r2(current - later);
@@ -2342,6 +2414,20 @@ function openTransactionForm(existing = null, preset = {}) {
   return sheet;
 }
 
+/** Open a new transaction prefilled from an earlier one, dated today. Receipts and bill links are not copied. */
+function logAgain(t) {
+  const fallback = (state.accounts.find((a) => !isCard(a)) || state.accounts[0])?.id;
+  const accountId = state.acc.has(t.accountId) ? t.accountId : fallback;
+  const toAccountId = t.type === 'transfer' && state.acc.has(t.toAccountId) && t.toAccountId !== accountId ? t.toAccountId : '';
+  const known = (id) => (id && state.cat.has(id) ? id : '');
+  openTransactionForm(null, {
+    type: t.type, amount: String(r2(t.amount)), accountId, toAccountId,
+    categoryId: t.type === 'transfer' ? '' : known(t.categoryId), note: t.note || '',
+    splits: (t.splits || []).map((x) => ({ categoryId: known(x.categoryId), amount: String(r2(x.amount)), note: x.note || '' })),
+    receiptImage: null, day: todayYmd(),
+  });
+}
+
 /** The active plan a purchase was converted into, if any; warns and returns it so callers can stop. */
 function blockedByPlan(t, what) {
   const hit = sourcePlanOf(t);
@@ -2364,11 +2450,13 @@ async function removeTransactionWithUndo(t) {
 function openTransactionDetail(t) {
   const v = txVisual(t);
   const when = new Date(t.date);
-  const typeBadge = { expense: '<span class="badge badge-neutral">Expense</span>', income: '<span class="badge badge-good">Income</span>', transfer: '<span class="badge badge-accent">Transfer</span>', loan: '<span class="badge badge-accent">Loan or repayment</span>' }[t.type];
+  const typeBadge = { expense: '<span class="badge badge-neutral">Expense</span>', income: '<span class="badge badge-good">Income</span>', transfer: '<span class="badge badge-accent">Transfer</span>', loan: '<span class="badge badge-accent">Loan or repayment</span>', adjust: '<span class="badge badge-neutral">Balance adjustment</span>' }[t.type];
   const line = (k, val) => `<div class="flex items-start justify-between gap-4 py-2.5 text-[14px]"><span class="muted shrink-0">${k}</span><span class="min-w-0 text-right font-medium">${val}</span></div>`;
   const plan = sourcePlanOf(t);
   const fromPlan = t.installmentId ? findPlan(t.installmentId) : null;
   const canConvert = t.type === 'expense' && isCard(state.acc.get(t.accountId)) && !plan && !t.installmentId && !t.peerId;
+  // Logging again copies a hand-made entry; people, installments and adjustments have their own flows.
+  const canRepeat = ['expense', 'income', 'transfer'].includes(t.type) && !t.peerId && !t.installmentId;
   const planLink = (hit) => `<button type="button" class="rounded text-indigo-600 underline decoration-indigo-600/30 underline-offset-2 outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/60 dark:text-indigo-400" data-plan-open="${hit.p.id}">${esc(hit.p.title)}</button>`;
   const splits = t.splits?.length ? `<div class="mt-4"><span class="label">Split</span><div class="card-inset divide-y divide-zinc-200/70 px-3 dark:divide-zinc-800/80">${t.splits.map((s) => {
     const c = catOf(s.categoryId);
@@ -2381,11 +2469,11 @@ function openTransactionDetail(t) {
         <div class="min-w-0 flex-1"><div class="selectable truncate text-[16px] font-semibold">${esc(v.title)}</div><div class="mt-0.5">${typeBadge}</div></div></div>
       <div class="mt-4 text-[34px] font-semibold tracking-tight">${amountHtml(t, 'text-[34px]')}</div>
       <div class="mt-3 divide-y divide-zinc-200/70 dark:divide-zinc-800/80">
-        ${t.type === 'transfer' ? line('From', esc(accName(t.accountId))) + line('To', esc(accName(t.toAccountId))) : line(t.type === 'income' || (t.type === 'loan' && t.p2pDir === 'in') ? 'Into' : 'From', esc(accName(t.accountId)))}
+        ${t.type === 'adjust' ? line('Account', esc(accName(t.accountId))) + line('Counts as', 'Neither spending nor income') : t.type === 'transfer' ? line('From', esc(accName(t.accountId))) + line('To', esc(accName(t.toAccountId))) : line(t.type === 'income' || (t.type === 'loan' && t.p2pDir === 'in') ? 'Into' : 'From', esc(accName(t.accountId)))}
         ${t.peerId ? line(t.p2pDir === 'in' ? 'From' : 'To', esc(contactOf(t.peerId)?.name || t.peerName || 'Someone')) : ''}
-        ${t.type !== 'transfer' && t.type !== 'loan' && !t.splits?.length ? line('Category', esc(catOf(t.categoryId).name)) : ''}
+        ${t.type !== 'transfer' && t.type !== 'loan' && t.type !== 'adjust' && !t.splits?.length ? line('Category', esc(catOf(t.categoryId).name)) : ''}
         ${line('Date', `${relDay(when)}, ${fmtTime(when)}`)}
-        ${t.note ? line('Note', `<span class="selectable break-words">${esc(t.note)}</span>`) : ''}
+        ${t.note && t.type !== 'adjust' ? line('Note', `<span class="selectable break-words">${esc(t.note)}</span>`) : ''}
         ${t.recurringId ? line('Source', 'Bill') : ''}
         ${plan ? line('Installments', planLink(plan)) : ''}
         ${t.installmentId ? line('Source', fromPlan ? `Installment plan ${planLink(fromPlan)}` : 'Installment plan (deleted)') : ''}
@@ -2394,10 +2482,14 @@ function openTransactionDetail(t) {
       ${t.receiptImage ? `<div class="mt-4"><span class="label">Receipt</span><button type="button" class="press block w-full overflow-hidden rounded-2xl border border-zinc-200/70 outline-none dark:border-zinc-800/80" data-receipt><img src="${t.receiptImage}" alt="Receipt photo" class="max-h-56 w-full object-cover" /></button></div>` : ''}
       ${t.peerId && t.p2pDir === 'out' ? `<button type="button" class="btn btn-secondary mt-6 w-full" data-p2p-receipt>${icon('qr', 'h-4 w-4')}Show receipt code</button>` : ''}
       ${canConvert ? `<button type="button" class="btn btn-secondary mt-6 w-full" data-convert>${icon('layers', 'h-4 w-4')}Convert to installments</button>` : ''}
-      <div class="${(t.peerId && t.p2pDir === 'out') || canConvert ? 'mt-2' : 'mt-6'} grid grid-cols-2 gap-2">
-        <button type="button" class="btn btn-danger" data-del>${icon('trash', 'h-4 w-4')}Delete</button>
-        <button type="button" class="btn btn-primary" data-edit>${icon('pencil', 'h-4 w-4')}Edit</button>
-      </div>`,
+      <div class="${(t.peerId && t.p2pDir === 'out') || canConvert ? 'mt-2' : 'mt-6'} flex gap-2">
+        ${t.type === 'adjust'
+          ? `<button type="button" class="btn btn-danger flex-1" data-del>${icon('trash', 'h-4 w-4')}Delete adjustment</button>`
+          : `<button type="button" class="btn btn-danger ${canRepeat ? 'w-12 px-0' : 'flex-1'}" data-del aria-label="Delete transaction">${icon('trash', 'h-4 w-4')}${canRepeat ? '' : 'Delete'}</button>
+            ${canRepeat ? `<button type="button" class="btn btn-secondary flex-1" data-repeat>${icon('copy', 'h-4 w-4')}Log again</button>` : ''}
+            <button type="button" class="btn btn-primary flex-1" data-edit>${icon('pencil', 'h-4 w-4')}Edit</button>`}
+      </div>
+      ${t.type === 'adjust' ? `<p class="muted mt-3 text-center text-[12px] leading-relaxed">Deleting it puts ${esc(accName(t.accountId))} back to the balance it had before.</p>` : ''}`,
     mount(el, layer) {
       el.querySelector('[data-receipt]')?.addEventListener('click', () => openReceiptViewer(t.receiptImage));
       el.querySelector('[data-p2p-receipt]')?.addEventListener('click', () => { layer.close(); setTimeout(() => openReceiptSheet(t), 60); });
@@ -2406,7 +2498,9 @@ function openTransactionDetail(t) {
         const hit = findPlan(b.dataset.planOpen);
         if (hit) { layer.close(); setTimeout(() => openPlanDetail(hit.a, hit.p), 60); }
       }));
-      el.querySelector('[data-edit]').onclick = () => { layer.close(); setTimeout(() => (t.peerId ? openPeerForm({ mode: 'edit', existing: t }) : openTransactionForm(t)), 60); };
+      el.querySelector('[data-repeat]')?.addEventListener('click', () => { layer.close(); setTimeout(() => logAgain(t), 60); });
+      const edit = el.querySelector('[data-edit]');
+      if (edit) edit.onclick = () => { layer.close(); setTimeout(() => (t.peerId ? openPeerForm({ mode: 'edit', existing: t }) : openTransactionForm(t)), 60); };
       el.querySelector('[data-del]').onclick = async () => { layer.close(); await removeTransactionWithUndo(t); };
     },
   });
@@ -2433,14 +2527,16 @@ function openAccountForm(existing = null) {
         host.innerHTML = `
           ${seg('acc-type', Object.entries(ACCOUNT_TYPES).map(([k, v]) => [k, v.label]), f.type, 4)}
           <label class="mt-4 block"><span class="label">Name</span><input id="acc-name" class="field" maxlength="40" placeholder="${card ? 'e.g. Rewards Card' : f.type === 'ewallet' ? 'e.g. GCash' : f.type === 'cash' ? 'e.g. Cash on Hand' : 'e.g. Savings Account'}" value="${esc(f.name)}" /></label>
-          <label class="mt-3 block"><span class="label">${card ? 'Amount owed now' : 'Current balance'}</span><input id="acc-balance" class="field font-semibold" inputmode="decimal" placeholder="0.00" value="${esc(f.balance)}" /></label>
+          <label class="mt-3 block"><span class="label">${card ? 'Amount owed now' : 'Current balance'}</span><input id="acc-balance" class="field font-semibold" inputmode="decimal" placeholder="0.00" value="${esc(f.balance)}" />
+            ${existing ? `<span class="muted mt-1.5 block text-[12px]">A change here is logged as a balance adjustment, so your history still adds up.</span>` : ''}</label>
           ${card ? `<label class="mt-3 block"><span class="label">Credit limit</span><input id="acc-limit" class="field" inputmode="decimal" placeholder="0.00" value="${esc(f.creditLimit ?? '')}" /></label>
             <div class="mt-3 grid grid-cols-2 gap-3">
               <label><span class="label">Statement day</span><input id="acc-billing" class="field" inputmode="numeric" placeholder="1–31" value="${esc(f.billingDay ?? '')}" /></label>
               <label><span class="label">Payment due day</span><input id="acc-due" class="field" inputmode="numeric" placeholder="1–31" value="${esc(f.dueDay ?? '')}" /></label>
             </div>` : ''}
           <div class="mt-4"><span class="label">Color</span>${colorSwatches(f.color)}</div>
-          ${existing ? `<div class="mt-5 grid grid-cols-2 gap-2">
+          ${existing ? `<button type="button" class="btn btn-secondary mt-5 w-full" id="acc-reconcile">${icon('scale', 'h-4 w-4')}Check against ${card ? 'card' : 'bank'} balance</button>
+            <div class="mt-2 grid grid-cols-2 gap-2">
               <button type="button" class="btn btn-secondary" id="acc-txs">${icon('list', 'h-4 w-4')}Transactions</button>
               ${card ? `<button type="button" class="btn btn-secondary" id="acc-ics">${icon('calPlus', 'h-4 w-4')}Due reminder</button>` : '<span></span>'}
             </div>` : ''}
@@ -2451,6 +2547,7 @@ function openAccountForm(existing = null) {
           </div>`;
         host.querySelectorAll('[data-seg="acc-type"]').forEach((b) => b.onclick = () => { sync(); f.type = b.dataset.value; draw(); });
         host.querySelectorAll('[data-color]').forEach((b) => b.onclick = () => { sync(); f.color = b.dataset.color; draw(); });
+        host.querySelector('#acc-reconcile')?.addEventListener('click', () => { layer.close(); setTimeout(() => openReconcile(state.acc.get(existing.id) || existing), 60); });
         host.querySelector('#acc-txs')?.addEventListener('click', () => { layer.close(); ui.txFilter = { q: '', type: 'all', categoryId: '', accountId: existing.id }; go('transactions'); });
         host.querySelector('#acc-ics')?.addEventListener('click', () => { sync(); downloadCardIcs({ ...existing, ...normalized() }); });
         host.querySelector('#acc-delete')?.addEventListener('click', async () => {
@@ -2508,19 +2605,107 @@ function openAccountForm(existing = null) {
         const acc = { ...(existing || { id: uid(), createdAt: new Date().toISOString(), order: state.accounts.length }), ...n };
         // Billing may have run while the form was open: keep the plans as they are now, and the
         // stored balance too unless the person typed a new one.
+        let adj = null;
         if (live) {
           acc.installments = live.installments;
-          if (n.balance === r2(existing.balance)) acc.balance = live.balance;
+          acc.balance = live.balance;
+          // A typed balance is logged as an adjustment, unless the account switched between card
+          // and money account, where the number changes meaning and simply replaces the old one.
+          if (n.balance !== r2(existing.balance)) {
+            if (isCard(live) === isCard(acc)) {
+              adj = adjustmentTx(acc, n.balance);
+              if (adj) applyTx(new Map([[acc.id, acc]]), adj, 1);
+            } else acc.balance = n.balance;
+          }
         }
         try {
-          await FinanceDB.put('accounts', acc);
+          await FinanceDB.run(['accounts', 'transactions'], 'readwrite', (s) => {
+            s.accounts.put(acc);
+            if (adj) s.transactions.put(adj);
+          });
           await loadState();
           layer.close();
           render();
-          toast(existing ? 'Account updated' : `${acc.name} added`, { tone: 'success' });
+          toast(existing ? (adj ? `Account updated · ${money(adj.adjDir === 'in' ? adj.amount : -adj.amount, { sign: true })} adjustment logged` : 'Account updated') : `${acc.name} added`, { tone: 'success' });
         } catch (er) { reportError(er, 'Not saved'); }
       });
       draw();
+    },
+  });
+}
+
+/**
+ * Compare an account with what the bank, e-wallet or card app shows. A difference is logged as a
+ * balance adjustment (never spending or income), so the history still adds up to the balance.
+ */
+function checkedAgo(iso) {
+  const d = new Date(iso);
+  const n = dayDiff(d, new Date());
+  return n <= 0 ? 'today' : n === 1 ? 'yesterday' : `on ${fmtDate(d)}`;
+}
+
+function openReconcile(acc) {
+  const card = isCard(acc);
+  let typed = '';
+  openSheet({
+    title: `Check ${acc.name}`,
+    focus: '#rec-amount',
+    body: `<form id="rec-form" novalidate autocomplete="off">
+      <div class="card-inset flex items-center justify-between px-4 py-3 text-[14px]"><span class="muted">${card ? 'Pitaka says you owe' : 'Pitaka says'}</span><span class="font-semibold">${money(acc.balance)}</span></div>
+      <label class="mt-4 block" for="rec-amount"><span class="label">${card ? 'Amount owed in your card app' : `Balance in your ${acc.type === 'cash' ? 'wallet, counted' : 'bank or e-wallet app'}`}</span>
+        <input id="rec-amount" class="field text-[17px] font-semibold" inputmode="decimal" placeholder="${esc(r2(acc.balance).toFixed(2))}" /></label>
+      <p id="rec-diff" class="mt-3 min-h-[2.5rem] text-[13px] leading-relaxed"></p>
+      ${acc.reconciledAt ? `<p class="muted text-[12px]">Last checked ${checkedAgo(acc.reconciledAt)}.</p>` : ''}
+      <button type="submit" class="btn btn-primary mt-5 w-full" id="rec-save" disabled>Save</button>
+    </form>`,
+    mount(el, layer) {
+      const input = el.querySelector('#rec-amount');
+      const diffEl = el.querySelector('#rec-diff');
+      const save = el.querySelector('#rec-save');
+      const value = () => { const v = typed.trim(); return v === '' || Number.isNaN(Number(v)) ? null : r2(Number(v)); };
+      const refresh = () => {
+        const v = value();
+        save.disabled = v === null;
+        if (v === null) { diffEl.innerHTML = '<span class="muted">Enter what the app shows to compare.</span>'; save.textContent = 'Save'; return; }
+        const live = state.acc.get(acc.id) || acc;
+        const t = adjustmentTx(live, v);
+        if (!t) { diffEl.innerHTML = `<span class="font-medium text-emerald-600 dark:text-emerald-400">${icon('check', 'mr-1 inline h-4 w-4 align-[-3px]')}Matches. Nothing to adjust.</span>`; save.textContent = 'Mark as checked'; return; }
+        const signed = t.adjDir === 'in' ? t.amount : -t.amount;
+        diffEl.innerHTML = `Pitaka is <b>${money(t.amount)} ${(card ? t.adjDir === 'in' : t.adjDir === 'out') ? 'higher' : 'lower'}</b>. Saving logs a <b>${money(signed, { sign: true })}</b> balance adjustment. It is not counted as spending or income.`;
+        save.textContent = 'Save adjustment';
+      };
+      input.addEventListener('input', () => {
+        const v = input.value.replace(/[^0-9.\-]/g, '');
+        if (v !== input.value) input.value = v;
+        typed = v;
+        refresh();
+      });
+      el.querySelector('#rec-form').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const v = value();
+        if (v === null) return;
+        save.disabled = true;
+        const live = state.acc.get(acc.id);
+        if (!live) { layer.close(); return; }
+        const t = adjustmentTx(live, v);
+        const checked = { ...live, reconciledAt: new Date().toISOString() };
+        if (t) applyTx(new Map([[checked.id, checked]]), t, 1);
+        try {
+          await FinanceDB.run(['accounts', 'transactions'], 'readwrite', (s) => {
+            if (t) s.transactions.put(t);
+            s.accounts.put(checked);
+          });
+          await loadState();
+          layer.close();
+          render();
+          if (!t) { toast(`${acc.name} matches`, { tone: 'success' }); return; }
+          toast(`${acc.name} adjusted by ${money(t.adjDir === 'in' ? t.amount : -t.amount, { sign: true })}`, {
+            tone: 'success', action: 'Undo',
+            onAction: async () => { await deleteTransaction(t); render(); toast('Adjustment removed'); },
+          });
+        } catch (err) { save.disabled = false; reportError(err, 'Not saved'); }
+      });
+      refresh();
     },
   });
 }
@@ -3343,13 +3528,76 @@ function downloadCardIcs(a) {
    ===================================================================== */
 const stamp = () => { const d = new Date(); return `${ymd(d)}-${pad(d.getHours())}${pad(d.getMinutes())}`; };
 
+/**
+ * Back up everything. Where the phone can share files, the backup goes to the share sheet
+ * (Drive, Messenger, email); otherwise it downloads. Cancelling the share sheet records nothing.
+ */
 async function exportBackup() {
   try {
     const data = await FinanceDB.exportAll();
-    const payload = { app: 'pitaka', format: 1, exportedAt: new Date().toISOString(), data };
-    downloadFile(`pitaka-backup-${stamp()}.json`, JSON.stringify(payload, null, 2), 'application/json');
-    toast(`Backup saved · ${data.transactions.length} transactions`, { tone: 'success' });
+    const at = new Date().toISOString();
+    const text = JSON.stringify({ app: 'pitaka', format: 1, exportedAt: at, data }, null, 2);
+    const name = `pitaka-backup-${stamp()}`;
+    let shared = false;
+    if (navigator.share && navigator.canShare) {
+      // Chrome shares only a fixed list of file types: .json is not on it, plain text is.
+      // Restore accepts both, and checks the contents either way.
+      const file = [new File([text], `${name}.json`, { type: 'application/json' }), new File([text], `${name}.txt`, { type: 'text/plain' })]
+        .find((f) => { try { return navigator.canShare({ files: [f] }); } catch (_) { return false; } });
+      if (file) {
+        try {
+          await navigator.share({ files: [file], title: 'Pitaka backup' });
+          shared = true;
+        } catch (err) {
+          if (err?.name === 'AbortError') return;
+          // Anything else (for example the tap expired while a large backup was read): download instead.
+        }
+      }
+    }
+    if (!shared) downloadFile(`${name}.json`, text, 'application/json');
+    await setSetting('lastBackupAt', at);
+    render();
+    toast(`${shared ? 'Backup shared' : 'Backup saved to Downloads'} · ${data.transactions.length} transactions`, { tone: 'success' });
   } catch (err) { reportError(err, 'Backup failed'); }
+}
+
+const BACKUP_NUDGE_DAYS = 14;
+const BACKUP_NUDGE_CHANGES = 30;
+
+/** How stale the last backup is: transactions added or edited since, and days since. */
+function backupStatus() {
+  const s = state.settings;
+  const last = s.lastBackupAt || null;
+  // Changes count from the last backup, or from when demo data was loaded, or from the start.
+  const ref = last || s.backupSince || '';
+  let changed = 0, oldest = null;
+  for (const t of state.transactions) {
+    const at = String(t.updatedAt || t.createdAt || '');
+    if (at > ref) { changed += 1; if (!oldest || at < oldest) oldest = at; }
+  }
+  const days = last ? dayDiff(new Date(last), new Date()) : oldest ? dayDiff(new Date(oldest), new Date()) : 0;
+  const snoozed = s.backupSnoozeUntil && new Date(s.backupSnoozeUntil) > new Date();
+  const due = changed > 0 && !snoozed && (days >= BACKUP_NUDGE_DAYS || changed >= BACKUP_NUDGE_CHANGES);
+  return { last, changed, days, due };
+}
+
+function backupAgo(st) {
+  if (!st.last) return 'Never backed up';
+  return `Last backup ${st.days <= 0 ? 'today' : st.days === 1 ? 'yesterday' : `${st.days} days ago`}`;
+}
+
+function backupNudgeCard() {
+  const st = backupStatus();
+  if (!st.due) return '';
+  const what = `${backupAgo(st)} · ${st.changed} ${st.changed === 1 ? 'change' : 'changes'}${st.last ? ' since' : ''}`;
+  return `<section class="card mt-3 flex items-center gap-3 p-4" aria-label="Backup reminder">
+    <span class="ico h-10 w-10 bg-amber-500/10 text-amber-600 dark:text-amber-400">${icon('shieldAlert', 'h-[18px] w-[18px]')}</span>
+    <div class="min-w-0 flex-1"><div class="text-[14.5px] font-medium">Time to back up</div><div class="muted text-[12.5px] leading-snug">${what}</div></div>
+    <div class="flex shrink-0 flex-col items-end gap-1">
+      <button type="button" class="btn btn-primary btn-sm h-8 px-3 text-[12.5px]" data-action="backup-export">${icon('share', 'h-3.5 w-3.5')}Back up</button>
+      <button type="button" class="btn btn-ghost btn-sm h-7 px-2 text-[12px]" data-action="backup-later">Later</button>
+    </div>
+  </section>`;
 }
 
 function validateBackup(json) {
@@ -3376,7 +3624,7 @@ function validateBackup(json) {
     if (!Array.isArray(a.installments) || (a.installments.length && a.type !== 'credit_card') || !a.installments.every(planOk)) throw new Error('Some installment plans are malformed.');
   }
   for (const t of data.transactions) {
-    if (!['expense', 'income', 'transfer', 'loan'].includes(t.type) || !Number.isFinite(Number(t.amount)) || !t.date || (t.type === 'loan' && (!t.peerId || !['in', 'out'].includes(t.p2pDir)))) throw new Error('Some transactions are malformed.');
+    if (!['expense', 'income', 'transfer', 'loan', 'adjust'].includes(t.type) || !Number.isFinite(Number(t.amount)) || !t.date || (t.type === 'loan' && (!t.peerId || !['in', 'out'].includes(t.p2pDir))) || (t.type === 'adjust' && !['in', 'out'].includes(t.adjDir))) throw new Error('Some transactions are malformed.');
   }
   return data;
 }
@@ -3387,8 +3635,8 @@ async function importBackup() {
   input.onchange = async () => {
     const file = input.files[0];
     if (!file) return;
-    let data;
-    try { data = validateBackup(JSON.parse(await file.text())); } catch (err) { toast(err instanceof SyntaxError ? 'That file is not valid JSON.' : err.message, { tone: 'error', duration: 6000 }); return; }
+    let data, json;
+    try { json = JSON.parse(await file.text()); data = validateBackup(json); } catch (err) { toast(err instanceof SyntaxError ? 'That file is not valid JSON.' : err.message, { tone: 'error', duration: 6000 }); return; }
     const counts = ['accounts', 'transactions', 'budgets', 'recurring', 'goals', 'templates', 'contacts'].map((k) => `<div class="flex justify-between py-1.5"><span class="muted capitalize">${k === 'goals' ? 'Sinking funds' : k === 'recurring' ? 'Recurring bills' : k === 'contacts' ? 'People' : k}</span><span class="font-semibold">${data[k].length}</span></div>`).join('');
     const ok = await confirmSheet({
       title: 'Restore this backup?',
@@ -3405,6 +3653,10 @@ async function importBackup() {
       await FinanceDB.replaceAll(data);
       await loadState();
       if (!state.settings.seeded) await setSetting('seeded', true);
+      // The phone now holds exactly what that file holds, so it counts as backed up as of then.
+      const exportedAt = json && typeof json.exportedAt === 'string' && !Number.isNaN(Date.parse(json.exportedAt)) ? json.exportedAt : null;
+      await setSetting('lastBackupAt', exportedAt);
+      await setSetting('backupSince', exportedAt ? null : new Date().toISOString());
       try { await processDue(); } catch (err) { console.error(err); }
       applyTheme(); render();
       toast(`Restored ${data.transactions.length} transactions`, { tone: 'success' });
@@ -3423,10 +3675,10 @@ function exportCsv(list, label) {
   const rows = [['Date', 'Time', 'Type', 'Amount', 'Signed amount', 'Category', 'Account', 'To account', 'Note', 'Splits', 'Has receipt', 'Person']];
   for (const t of list) {
     const d = new Date(t.date);
-    const signed = t.type === 'income' ? t.amount : t.type === 'expense' ? -t.amount : t.type === 'loan' ? (t.p2pDir === 'in' ? t.amount : -t.amount) : 0;
+    const signed = t.type === 'income' ? t.amount : t.type === 'expense' ? -t.amount : signedMove(t);
     rows.push([
-      ymd(d), `${pad(d.getHours())}:${pad(d.getMinutes())}`, t.type, t.amount.toFixed(2), signed.toFixed(2),
-      t.type === 'transfer' || t.type === 'loan' ? '' : t.splits?.length ? 'Split' : catOf(t.categoryId).name,
+      ymd(d), `${pad(d.getHours())}:${pad(d.getMinutes())}`, t.type === 'adjust' ? 'adjustment' : t.type, t.amount.toFixed(2), signed.toFixed(2),
+      t.type === 'transfer' || t.type === 'loan' || t.type === 'adjust' ? '' : t.splits?.length ? 'Split' : catOf(t.categoryId).name,
       accName(t.accountId), t.toAccountId ? accName(t.toAccountId) : '', t.note || '',
       (t.splits || []).map((s) => `${catOf(s.categoryId).name}: ${Number(s.amount).toFixed(2)}${s.note ? ` (${s.note})` : ''}`).join('; '),
       t.receiptImage ? 'yes' : '',
@@ -3447,6 +3699,9 @@ async function loadDemo() {
   try {
     await FinanceDB.replaceAll(buildDemoData(), true);
     await loadState();
+    // Sample data is not worth a backup reminder: only changes from here on count.
+    await setSetting('backupSince', new Date().toISOString());
+    await setSetting('lastBackupAt', null);
     await processDue();
     ui.view = 'home';
     render();
@@ -4249,6 +4504,7 @@ document.addEventListener('click', async (e) => {
     case 'reminders-toggle': toggleReminders(); break;
     case 'reminders-test': testReminder(); break;
     case 'backup-export': exportBackup(); break;
+    case 'backup-later': setSetting('backupSnoozeUntil', addDays(new Date(), 3).toISOString()).then(render, reportError); break;
     case 'backup-import': importBackup(); break;
     case 'demo-load': loadDemo(); break;
     case 'clear-all': clearAll(); break;

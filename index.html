@@ -10,6 +10,8 @@
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="Pitaka" />
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png" />
   <link rel="manifest" href="manifest.json" />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%234F46E5'/%3E%3Crect x='14' y='21' width='36' height='26' rx='6' fill='none' stroke='white' stroke-width='4'/%3E%3Cpath d='M14 27v-3a6 6 0 0 1 5-6l18-3a4 4 0 0 1 5 4v2' fill='none' stroke='white' stroke-width='4' stroke-linecap='round'/%3E%3Ccircle cx='41' cy='34' r='3' fill='white'/%3E%3C/svg%3E" />
 
@@ -236,6 +238,12 @@ function money(n, { sign = false, compact = false, symbol = true } = {}) {
 const trimZero = (s) => s.replace(/\.0$/, '');
 const parseAmount = (s) => { const n = parseFloat(String(s).replace(/[^0-9.]/g, '')); return Number.isFinite(n) ? r2(n) : 0; };
 const hexA = (hex, a) => hex + Math.round(a * 255).toString(16).padStart(2, '0');
+/** Record ids, colours and receipt images that are safe to put in HTML attributes. */
+const SAFE_ID = /^[A-Za-z0-9_-]{1,80}$/;
+const COLOR_RE = /^#[0-9A-Fa-f]{6}$/;
+const IMAGE_DATA_RE = /^data:image\/(jpeg|png|webp|gif);base64,[A-Za-z0-9+/]+=*$/;
+/** A currency symbol is shown inside HTML everywhere, so it may not carry markup characters. */
+const safeCurrency = (v) => (typeof v === 'string' ? v.replace(/[\u0000-\u001f\u007f-\u009f<>&"'`\s]/g, '').slice(0, 4) : '');
 
 /* =====================================================================
    Icons (inline SVG, 24px grid, 1.75 stroke)
@@ -463,12 +471,13 @@ async function loadState() {
   const defaultOrder = new Map(DEFAULT_CATEGORIES.map((c, i) => [c.id, i]));
   state.categories = categories.sort((a, b) => (defaultOrder.get(a.id) ?? 99) - (defaultOrder.get(b.id) ?? 99) || a.name.localeCompare(b.name));
   state.budgets = budgets;
-  state.recurring = recurring.sort((a, b) => a.nextDueDate.localeCompare(b.nextDueDate));
+  state.recurring = recurring.sort((a, b) => String(a.nextDueDate || '').localeCompare(String(b.nextDueDate || '')));
   state.goals = goals;
   state.templates = templates.sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
   state.contacts = contacts.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
   state.settings = { ...DEFAULT_SETTINGS };
   settingsRows.forEach((r) => { state.settings[r.key] = r.value; });
+  state.settings.currency = safeCurrency(state.settings.currency) || DEFAULT_SETTINGS.currency;
   state.acc = new Map(state.accounts.map((a) => [a.id, a]));
   state.cat = new Map(state.categories.map((c) => [c.id, c]));
 }
@@ -1883,6 +1892,12 @@ function remindersRow(item) {
       <span class="min-w-0 flex-1 text-[13.5px] font-medium text-indigo-600 dark:text-indigo-400">Send a test reminder now</span></button>`;
 }
 
+// iPadOS reports itself as a Mac; touch points tell them apart.
+const isIOS = () => /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+// Other iOS browsers (Chrome, Firefox, Edge) tag their user agent; only Safari offers Add to Home Screen everywhere.
+const isIOSSafari = () => isIOS() && !/CriOS|FxiOS|EdgiOS|OPiOS/.test(navigator.userAgent);
+const isStandalone = () => navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
+
 function settingsSection() {
   const s = state.settings;
   const persisted = state.persisted;
@@ -1913,8 +1928,13 @@ function settingsSection() {
       <div class="flex items-center gap-3 px-2 py-2.5">
         <span class="ico h-9 w-9 bg-zinc-200/60 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">${icon('database', 'h-[18px] w-[18px]')}</span>
         <span class="min-w-0 flex-1"><span class="block text-[14.5px] font-medium">Storage protection</span>
-          <span class="muted block text-[12px]">${persisted ? 'Android will not clear this data to free space' : 'Install the app to the home screen to protect it'}${usage ? ` · <span class="font-mono text-[11px]">${usage}</span>` : ''}</span></span>${badge}
+          <span class="muted block text-[12px]">${persisted ? 'Your phone will not clear this data to free space' : 'Install the app to the home screen to protect it'}${usage ? ` · <span class="font-mono text-[11px]">${usage}</span>` : ''}</span></span>${badge}
       </div>
+      ${isIOS() && !isStandalone() ? `<div class="flex items-center gap-3 px-2 py-2.5">
+        <span class="ico h-9 w-9 bg-amber-500/10 text-amber-700 dark:text-amber-300">${icon('alert', 'h-[18px] w-[18px]')}</span>
+        <span class="min-w-0 flex-1"><span class="block text-[14.5px] font-medium">Add to Home Screen</span>
+          <span class="muted block text-[12px] leading-snug">${isIOSSafari() ? 'Tap Share, then Add to Home Screen.' : 'Open this page in Safari, tap Share, then Add to Home Screen.'} Safari can erase data of sites you have not opened for 7 days.</span></span>
+      </div>` : ''}
       ${item('backup-export', 'share', 'Back up now', `${backupAgo(backupSt)}${backupSt.changed ? ` · ${backupSt.changed} new ${backupSt.changed === 1 ? 'change' : 'changes'}` : ''}`, backupSt.due ? `<span class="badge badge-warn">Due</span>` : undefined)}
       ${item('backup-import', 'upload', 'Restore from backup', 'Replaces the data on this phone')}
       ${item('csv-export-all', 'table', 'Export transactions', 'CSV for Excel or Google Sheets')}
@@ -3672,10 +3692,68 @@ function validateBackup(json) {
   for (const a of data.accounts) {
     if (a.installments === undefined || a.installments === null) continue;
     if (!Array.isArray(a.installments) || (a.installments.length && a.type !== 'credit_card') || !a.installments.every(planOk)) throw new Error('Some installment plans are malformed.');
+    if (!a.installments.every((p) => SAFE_ID.test(p.id))) throw new Error('Some installment plans are malformed.');
+  }
+
+  // Everything below ends up in the page or in arithmetic, so a file must not be able to
+  // inject markup (ids, colours, images) or break the app on load (missing dates, text amounts).
+  const bad = (k) => { throw new Error(`Some “${k}” records are malformed.`); };
+  const amount = (o, f) => {
+    const v = typeof o[f] === 'string' && AMOUNT_RE.test(o[f].trim()) ? Number(o[f].trim().replace(/,/g, '')) : o[f];
+    if (!num(v)) return false;
+    o[f] = r2(v);
+    return true;
+  };
+  const optAmount = (o, f) => o[f] == null || amount(o, f);
+  const optId = (v) => v == null || v === '' || (typeof v === 'string' && SAFE_ID.test(v));
+  const optDay = (v) => v == null || (Number.isInteger(v) && v >= 1 && v <= 31);
+  const optImage = (v) => v == null || (typeof v === 'string' && IMAGE_DATA_RE.test(v));
+  const isText = (v) => typeof v === 'string' && v.trim() !== '';
+  const optText = (v) => v == null || typeof v === 'string';
+  for (const k of FinanceDB.STORES) {
+    if (k !== 'settings' && !data[k].every((o) => typeof o.id === 'string' && SAFE_ID.test(o.id))) bad(k);
+  }
+  for (const a of data.accounts) {
+    if (typeof a.balance === 'string' && /^-?\d+(\.\d+)?$/.test(a.balance.trim())) a.balance = r2(Number(a.balance));
+    if (!isText(a.name) || !ACCOUNT_TYPES[a.type] || !COLOR_RE.test(a.color || '') || !num(a.balance, -Infinity)
+      || !optAmount(a, 'creditLimit') || !optDay(a.billingDay) || !optDay(a.dueDay)) bad('accounts');
+  }
+  for (const c of data.categories) {
+    if (!isText(c.name) || !['expense', 'income'].includes(c.type) || !COLOR_RE.test(c.color || '') || !optText(c.icon)) bad('categories');
   }
   for (const t of data.transactions) {
-    if (!['expense', 'income', 'transfer', 'loan', 'adjust'].includes(t.type) || !Number.isFinite(Number(t.amount)) || !t.date || (t.type === 'loan' && (!t.peerId || !['in', 'out'].includes(t.p2pDir))) || (t.type === 'adjust' && !['in', 'out'].includes(t.adjDir))) throw new Error('Some transactions are malformed.');
+    if (!['expense', 'income', 'transfer', 'loan', 'adjust'].includes(t.type) || !amount(t, 'amount')
+      || typeof t.date !== 'string' || Number.isNaN(Date.parse(t.date))
+      || !optId(t.accountId) || !optId(t.toAccountId) || !optId(t.categoryId) || !optId(t.peerId) || !optText(t.note)
+      || !optImage(t.receiptImage)
+      || (t.splits != null && (!Array.isArray(t.splits) || !t.splits.every((s) => s && typeof s === 'object' && optId(s.categoryId) && amount(s, 'amount') && optText(s.note))))
+      || (t.type === 'loan' && (!t.peerId || !['in', 'out'].includes(t.p2pDir)))
+      || (t.type === 'adjust' && !['in', 'out'].includes(t.adjDir))) bad('transactions');
   }
+  for (const b of data.budgets) {
+    if (!(b.categoryId === 'overall' || optId(b.categoryId)) || !['daily', 'weekly', 'monthly'].includes(b.period) || !amount(b, 'amount')) bad('budgets');
+  }
+  for (const r of data.recurring) {
+    if (!isText(r.title) || !['expense', 'income', 'transfer'].includes(r.type) || !['once', 'weekly', 'monthly', 'yearly'].includes(r.frequency)
+      || !amount(r, 'amount') || !plausibleYmd(r.nextDueDate) || !optDay(r.dueDay)
+      || !optId(r.accountId) || !optId(r.toAccountId) || !optId(r.categoryId)) bad('recurring');
+  }
+  for (const g of data.goals) {
+    if (!isText(g.name) || !amount(g, 'targetAmount') || !amount(g, 'savedAmount') || !optId(g.linkedAccountId)
+      || !(g.deadline == null || g.deadline === '' || plausibleYmd(g.deadline))) bad('goals');
+  }
+  for (const t of data.templates) {
+    if (!isText(t.label) || !amount(t, 'amount') || !optId(t.categoryId) || !optId(t.accountId) || !optText(t.note)) bad('templates');
+  }
+  for (const c of data.contacts) {
+    if (!ID_RE.test(c.id) || !isText(c.name) || !optText(c.accountName) || !optText(c.currency)) bad('contacts');
+  }
+  // Settings: keep only a usable currency symbol and a well-formed send-to-person identity.
+  data.settings = data.settings.flatMap((s) => {
+    if (s.key === 'currency') return safeCurrency(s.value) ? [{ key: 'currency', value: safeCurrency(s.value) }] : [];
+    if (s.key === 'profile') return s.value && typeof s.value === 'object' && typeof s.value.peerId === 'string' && ID_RE.test(s.value.peerId) ? [s] : [];
+    return [s];
+  });
   return data;
 }
 
@@ -4566,8 +4644,9 @@ document.addEventListener('change', async (e) => {
   const r = e.target.closest('#view [data-range]');
   if (r) { ui.range[r.dataset.range] = r.value; renderView(); return; }
   if (e.target.id === 'currency-input') {
-    const v = e.target.value.trim();
+    const v = safeCurrency(e.target.value);
     if (!v) { e.target.value = state.settings.currency; return; }
+    e.target.value = v;
     await setSetting('currency', v); render(); toast(`Currency set to ${v}`, { tone: 'success' });
   }
 });

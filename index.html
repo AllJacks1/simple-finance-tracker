@@ -236,6 +236,12 @@ function money(n, { sign = false, compact = false, symbol = true } = {}) {
 const trimZero = (s) => s.replace(/\.0$/, '');
 const parseAmount = (s) => { const n = parseFloat(String(s).replace(/[^0-9.]/g, '')); return Number.isFinite(n) ? r2(n) : 0; };
 const hexA = (hex, a) => hex + Math.round(a * 255).toString(16).padStart(2, '0');
+/** Record ids, colours and receipt images that are safe to put in HTML attributes. */
+const SAFE_ID = /^[A-Za-z0-9_-]{1,80}$/;
+const COLOR_RE = /^#[0-9A-Fa-f]{6}$/;
+const IMAGE_DATA_RE = /^data:image\/(jpeg|png|webp|gif);base64,[A-Za-z0-9+/]+=*$/;
+/** A currency symbol is shown inside HTML everywhere, so it may not carry markup characters. */
+const safeCurrency = (v) => (typeof v === 'string' ? v.replace(/[\u0000-\u001f\u007f-\u009f<>&"'`\s]/g, '').slice(0, 4) : '');
 
 /* =====================================================================
    Icons (inline SVG, 24px grid, 1.75 stroke)
@@ -463,12 +469,13 @@ async function loadState() {
   const defaultOrder = new Map(DEFAULT_CATEGORIES.map((c, i) => [c.id, i]));
   state.categories = categories.sort((a, b) => (defaultOrder.get(a.id) ?? 99) - (defaultOrder.get(b.id) ?? 99) || a.name.localeCompare(b.name));
   state.budgets = budgets;
-  state.recurring = recurring.sort((a, b) => a.nextDueDate.localeCompare(b.nextDueDate));
+  state.recurring = recurring.sort((a, b) => String(a.nextDueDate || '').localeCompare(String(b.nextDueDate || '')));
   state.goals = goals;
   state.templates = templates.sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
   state.contacts = contacts.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
   state.settings = { ...DEFAULT_SETTINGS };
   settingsRows.forEach((r) => { state.settings[r.key] = r.value; });
+  state.settings.currency = safeCurrency(state.settings.currency) || DEFAULT_SETTINGS.currency;
   state.acc = new Map(state.accounts.map((a) => [a.id, a]));
   state.cat = new Map(state.categories.map((c) => [c.id, c]));
 }
@@ -3672,10 +3679,68 @@ function validateBackup(json) {
   for (const a of data.accounts) {
     if (a.installments === undefined || a.installments === null) continue;
     if (!Array.isArray(a.installments) || (a.installments.length && a.type !== 'credit_card') || !a.installments.every(planOk)) throw new Error('Some installment plans are malformed.');
+    if (!a.installments.every((p) => SAFE_ID.test(p.id))) throw new Error('Some installment plans are malformed.');
+  }
+
+  // Everything below ends up in the page or in arithmetic, so a file must not be able to
+  // inject markup (ids, colours, images) or break the app on load (missing dates, text amounts).
+  const bad = (k) => { throw new Error(`Some “${k}” records are malformed.`); };
+  const amount = (o, f) => {
+    const v = typeof o[f] === 'string' && AMOUNT_RE.test(o[f].trim()) ? Number(o[f].trim().replace(/,/g, '')) : o[f];
+    if (!num(v)) return false;
+    o[f] = r2(v);
+    return true;
+  };
+  const optAmount = (o, f) => o[f] == null || amount(o, f);
+  const optId = (v) => v == null || v === '' || (typeof v === 'string' && SAFE_ID.test(v));
+  const optDay = (v) => v == null || (Number.isInteger(v) && v >= 1 && v <= 31);
+  const optImage = (v) => v == null || (typeof v === 'string' && IMAGE_DATA_RE.test(v));
+  const isText = (v) => typeof v === 'string' && v.trim() !== '';
+  const optText = (v) => v == null || typeof v === 'string';
+  for (const k of FinanceDB.STORES) {
+    if (k !== 'settings' && !data[k].every((o) => typeof o.id === 'string' && SAFE_ID.test(o.id))) bad(k);
+  }
+  for (const a of data.accounts) {
+    if (typeof a.balance === 'string' && /^-?\d+(\.\d+)?$/.test(a.balance.trim())) a.balance = r2(Number(a.balance));
+    if (!isText(a.name) || !ACCOUNT_TYPES[a.type] || !COLOR_RE.test(a.color || '') || !num(a.balance, -Infinity)
+      || !optAmount(a, 'creditLimit') || !optDay(a.billingDay) || !optDay(a.dueDay)) bad('accounts');
+  }
+  for (const c of data.categories) {
+    if (!isText(c.name) || !['expense', 'income'].includes(c.type) || !COLOR_RE.test(c.color || '') || !optText(c.icon)) bad('categories');
   }
   for (const t of data.transactions) {
-    if (!['expense', 'income', 'transfer', 'loan', 'adjust'].includes(t.type) || !Number.isFinite(Number(t.amount)) || !t.date || (t.type === 'loan' && (!t.peerId || !['in', 'out'].includes(t.p2pDir))) || (t.type === 'adjust' && !['in', 'out'].includes(t.adjDir))) throw new Error('Some transactions are malformed.');
+    if (!['expense', 'income', 'transfer', 'loan', 'adjust'].includes(t.type) || !amount(t, 'amount')
+      || typeof t.date !== 'string' || Number.isNaN(Date.parse(t.date))
+      || !optId(t.accountId) || !optId(t.toAccountId) || !optId(t.categoryId) || !optId(t.peerId) || !optText(t.note)
+      || !optImage(t.receiptImage)
+      || (t.splits != null && (!Array.isArray(t.splits) || !t.splits.every((s) => s && typeof s === 'object' && optId(s.categoryId) && amount(s, 'amount') && optText(s.note))))
+      || (t.type === 'loan' && (!t.peerId || !['in', 'out'].includes(t.p2pDir)))
+      || (t.type === 'adjust' && !['in', 'out'].includes(t.adjDir))) bad('transactions');
   }
+  for (const b of data.budgets) {
+    if (!(b.categoryId === 'overall' || optId(b.categoryId)) || !['daily', 'weekly', 'monthly'].includes(b.period) || !amount(b, 'amount')) bad('budgets');
+  }
+  for (const r of data.recurring) {
+    if (!isText(r.title) || !['expense', 'income', 'transfer'].includes(r.type) || !['once', 'weekly', 'monthly', 'yearly'].includes(r.frequency)
+      || !amount(r, 'amount') || !plausibleYmd(r.nextDueDate) || !optDay(r.dueDay)
+      || !optId(r.accountId) || !optId(r.toAccountId) || !optId(r.categoryId)) bad('recurring');
+  }
+  for (const g of data.goals) {
+    if (!isText(g.name) || !amount(g, 'targetAmount') || !amount(g, 'savedAmount') || !optId(g.linkedAccountId)
+      || !(g.deadline == null || g.deadline === '' || plausibleYmd(g.deadline))) bad('goals');
+  }
+  for (const t of data.templates) {
+    if (!isText(t.label) || !amount(t, 'amount') || !optId(t.categoryId) || !optId(t.accountId) || !optText(t.note)) bad('templates');
+  }
+  for (const c of data.contacts) {
+    if (!ID_RE.test(c.id) || !isText(c.name) || !optText(c.accountName) || !optText(c.currency)) bad('contacts');
+  }
+  // Settings: keep only a usable currency symbol and a well-formed send-to-person identity.
+  data.settings = data.settings.flatMap((s) => {
+    if (s.key === 'currency') return safeCurrency(s.value) ? [{ key: 'currency', value: safeCurrency(s.value) }] : [];
+    if (s.key === 'profile') return s.value && typeof s.value === 'object' && typeof s.value.peerId === 'string' && ID_RE.test(s.value.peerId) ? [s] : [];
+    return [s];
+  });
   return data;
 }
 
@@ -4566,8 +4631,9 @@ document.addEventListener('change', async (e) => {
   const r = e.target.closest('#view [data-range]');
   if (r) { ui.range[r.dataset.range] = r.value; renderView(); return; }
   if (e.target.id === 'currency-input') {
-    const v = e.target.value.trim();
+    const v = safeCurrency(e.target.value);
     if (!v) { e.target.value = state.settings.currency; return; }
+    e.target.value = v;
     await setSetting('currency', v); render(); toast(`Currency set to ${v}`, { tone: 'success' });
   }
 });

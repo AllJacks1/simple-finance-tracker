@@ -1,9 +1,9 @@
 /* Pitaka service worker: precache on install, stale-while-revalidate at runtime. */
-const VERSION = 'pitaka-v11';
+const VERSION = 'pitaka-v12';
 const CACHE = `pitaka-cache-${VERSION}`;
 
 // Icons are real files, not data URLs, so Chrome on Android can install a full app (WebAPK) instead of a shortcut.
-const ICONS = ['./icons/icon-192.png', './icons/icon-512.png', './icons/maskable-192.png', './icons/maskable-512.png'];
+const ICONS = ['./icons/apple-touch-icon.png', './icons/icon-192.png', './icons/icon-512.png', './icons/maskable-192.png', './icons/maskable-512.png'];
 // The shell is cached under './' only. Some hosts (Cloudflare) redirect ./index.html to ./,
 // and a redirected response cannot answer a page load, so ./index.html is never cached.
 const SHELL = './';

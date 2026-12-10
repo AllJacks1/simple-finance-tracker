@@ -144,7 +144,14 @@ Installing matters:
 - **Bill reminders** only work in the installed app.
 - Long-press the icon for the **Add transaction** shortcut (`./?action=add`).
 
-It also works in desktop browsers and on iOS Safari, without reminders.
+On iPhone or iPad:
+
+1. Open the site in Safari (on iOS 16.4 or later, other browsers also offer it from their Share menu).
+2. Share → **Add to Home Screen**.
+
+Install on iOS too. Safari can erase the data of a site that has not been opened for 7 days; a Home Screen app is exempt. Insights → Data shows an *Add to Home Screen* hint until the app runs from the Home Screen. Bill reminders and the Add transaction shortcut are not available on iOS.
+
+It also works in desktop browsers.
 
 ---
 

@@ -10,6 +10,8 @@
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="Pitaka" />
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png" />
   <link rel="manifest" href="manifest.json" />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%234F46E5'/%3E%3Crect x='14' y='21' width='36' height='26' rx='6' fill='none' stroke='white' stroke-width='4'/%3E%3Cpath d='M14 27v-3a6 6 0 0 1 5-6l18-3a4 4 0 0 1 5 4v2' fill='none' stroke='white' stroke-width='4' stroke-linecap='round'/%3E%3Ccircle cx='41' cy='34' r='3' fill='white'/%3E%3C/svg%3E" />
 
@@ -1890,6 +1892,12 @@ function remindersRow(item) {
       <span class="min-w-0 flex-1 text-[13.5px] font-medium text-indigo-600 dark:text-indigo-400">Send a test reminder now</span></button>`;
 }
 
+// iPadOS reports itself as a Mac; touch points tell them apart.
+const isIOS = () => /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+// Other iOS browsers (Chrome, Firefox, Edge) tag their user agent; only Safari offers Add to Home Screen everywhere.
+const isIOSSafari = () => isIOS() && !/CriOS|FxiOS|EdgiOS|OPiOS/.test(navigator.userAgent);
+const isStandalone = () => navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
+
 function settingsSection() {
   const s = state.settings;
   const persisted = state.persisted;
@@ -1920,8 +1928,13 @@ function settingsSection() {
       <div class="flex items-center gap-3 px-2 py-2.5">
         <span class="ico h-9 w-9 bg-zinc-200/60 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">${icon('database', 'h-[18px] w-[18px]')}</span>
         <span class="min-w-0 flex-1"><span class="block text-[14.5px] font-medium">Storage protection</span>
-          <span class="muted block text-[12px]">${persisted ? 'Android will not clear this data to free space' : 'Install the app to the home screen to protect it'}${usage ? ` · <span class="font-mono text-[11px]">${usage}</span>` : ''}</span></span>${badge}
+          <span class="muted block text-[12px]">${persisted ? 'Your phone will not clear this data to free space' : 'Install the app to the home screen to protect it'}${usage ? ` · <span class="font-mono text-[11px]">${usage}</span>` : ''}</span></span>${badge}
       </div>
+      ${isIOS() && !isStandalone() ? `<div class="flex items-center gap-3 px-2 py-2.5">
+        <span class="ico h-9 w-9 bg-amber-500/10 text-amber-700 dark:text-amber-300">${icon('alert', 'h-[18px] w-[18px]')}</span>
+        <span class="min-w-0 flex-1"><span class="block text-[14.5px] font-medium">Add to Home Screen</span>
+          <span class="muted block text-[12px] leading-snug">${isIOSSafari() ? 'Tap Share, then Add to Home Screen.' : 'Open this page in Safari, tap Share, then Add to Home Screen.'} Safari can erase data of sites you have not opened for 7 days.</span></span>
+      </div>` : ''}
       ${item('backup-export', 'share', 'Back up now', `${backupAgo(backupSt)}${backupSt.changed ? ` · ${backupSt.changed} new ${backupSt.changed === 1 ? 'change' : 'changes'}` : ''}`, backupSt.due ? `<span class="badge badge-warn">Due</span>` : undefined)}
       ${item('backup-import', 'upload', 'Restore from backup', 'Replaces the data on this phone')}
       ${item('csv-export-all', 'table', 'Export transactions', 'CSV for Excel or Google Sheets')}

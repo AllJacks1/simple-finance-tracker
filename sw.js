@@ -1,5 +1,5 @@
 /* Pitaka service worker: precache on install, stale-while-revalidate at runtime. */
-const VERSION = 'pitaka-v12';
+const VERSION = 'pitaka-v13';
 const CACHE = `pitaka-cache-${VERSION}`;
 
 // Icons are real files, not data URLs, so Chrome on Android can install a full app (WebAPK) instead of a shortcut.
@@ -127,33 +127,101 @@ function nextDayOfMonth(day, from) {
   if (d < f) { m += 1; if (m > 11) { m = 0; y += 1; } d = new Date(y, m, Math.min(day, daysIn(y, m))); }
   return d;
 }
+function prevDayOfMonth(day, from) {
+  const f = dayStart(from);
+  const on = (y, m) => new Date(y, m, Math.min(day, daysIn(y, m)));
+  const d = on(f.getFullYear(), f.getMonth());
+  if (d <= f) return d;
+  const p = new Date(f.getFullYear(), f.getMonth() - 1, 1);
+  return on(p.getFullYear(), p.getMonth());
+}
+const plusDays = (d, n) => new Date(d.getFullYear(), d.getMonth(), d.getDate() + n);
 const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 
+/** What a transaction does to a card's debt. Mirrors applyTx() in index.html. */
+function cardDelta(t, id) {
+  const amt = Number(t.amount) || 0;
+  if (t.type === 'transfer') return (t.accountId === id ? amt : 0) - (t.toAccountId === id ? amt : 0);
+  if (t.accountId !== id) return 0;
+  if (t.type === 'expense') return amt;
+  if (t.type === 'income') return -amt;
+  if (t.type === 'loan') return t.p2pDir === 'in' ? -amt : amt;
+  if (t.type === 'adjust') return t.adjDir === 'in' ? -amt : amt;
+  return 0;
+}
+
 /**
- * What a card wants paid now: its balance minus installment principal not billed yet.
- * Mirrors cardDueNow() in index.html. Months whose date passed since the app last ran
- * count as billed here, with their interest added, so a stale database does not hide them.
+ * What a card wants paid now, and by when. Mirrors cardStatement() and cardDueNow() in index.html:
+ * what is left of the last statement, or everything owed when the card has no statement day.
+ * Installment months whose date passed since the app last ran count as billed here, with their
+ * interest added, so a stale database does not hide them.
  */
-function cardDueNow(a, now) {
+function cardStatus(a, transactions, now) {
   const today = dayStart(now);
-  let due = Number(a.balance) || 0;
+  const date = a.billingDay ? prevDayOfMonth(a.billingDay, now) : null;
+  const cut = date ? plusDays(date, 1) : null;
+  let owed = Number(a.balance) || 0;
+  let charges = 0, credits = 0;
+  const newCharges = new Map();
+  if (cut) {
+    for (const t of transactions) {
+      if (new Date(t.date) < cut) continue;
+      const d = cardDelta(t, a.id);
+      if (d > 0) { charges += d; newCharges.set(t.id, d); } else credits -= d;
+    }
+  }
   for (const p of Array.isArray(a.installments) ? a.installments : []) {
-    if (p.status !== 'active' || !(p.months >= 1) || !(p.principal > 0) || !p.firstBillDate) continue;
+    if (!(p.months >= 1) || !(p.principal > 0) || !p.firstBillDate) continue;
+    const active = p.status === 'active';
     const first = parseYmdStr(p.firstBillDate);
     const anchor = first.getDate();
     const dateOf = (i) => { const y = first.getFullYear(), m = first.getMonth() + i; return new Date(y, m, Math.min(anchor, daysIn(y, m))); };
     const logged = Math.min(Math.max(p.billed || 0, 0), p.months);
     let billed = logged;
-    while (billed < p.months && dateOf(billed) <= today) billed++;
+    while (active && billed < p.months && dateOf(billed) <= today) billed++;
     // Whole centavos each month, leftover on the last month: the same split as instSchedule() in index.html.
     const floorEach = (total) => Math.floor(Math.round(total * 100) / p.months) / 100;
     const v = Number(p.interestValue) || 0;
     const interestEach = p.interestMode === 'rate' ? round2((p.principal * v) / 100) : p.interestMode === 'total' ? floorEach(v) : round2(v);
     const totalInterest = p.interestMode === 'total' ? round2(v) : round2(interestEach * p.months);
-    for (let i = logged; i < billed; i++) due += i === p.months - 1 ? round2(totalInterest - interestEach * (p.months - 1)) : interestEach;
-    if (billed < p.months) due -= p.principal - floorEach(p.principal) * billed;
+    const each = floorEach(p.principal);
+    if (newCharges.has(p.sourceTxId)) charges -= Math.min(p.principal, newCharges.get(p.sourceTxId));
+    for (let i = 0; i < billed; i++) {
+      const last = i === p.months - 1;
+      const isNew = cut && dateOf(i) >= cut;
+      if (isNew) charges += last ? p.principal - each * (p.months - 1) : each;
+      if (i < logged) continue; // its interest is already in the balance
+      const interest = last ? round2(totalInterest - interestEach * (p.months - 1)) : interestEach;
+      owed += interest;
+      if (isNew) charges += interest;
+    }
+    if (active && billed < p.months) owed -= p.principal - each * billed;
   }
-  return round2(Math.max(0, due));
+  if (!date) return { remaining: round2(Math.max(0, owed)), due: a.dueDay ? nextDayOfMonth(a.dueDay, now) : null };
+  const day = ymdOf(date);
+  const total = a.statement && a.statement.date === day ? Number(a.statement.amount) || 0 : Math.max(0, owed - charges + credits);
+  return {
+    day, remaining: round2(Math.max(0, total - credits)),
+    next: nextDayOfMonth(a.billingDay, cut),
+    due: a.dueDay ? nextDayOfMonth(a.dueDay, cut) : null,
+  };
+}
+
+/** When a bill is next due, or null when settled. Mirrors billDate() in index.html. */
+function billDate(r, data, now) {
+  if (r.type !== 'transfer' || !['monthly', 'once'].includes(r.frequency)) return r.nextDueDate;
+  const a = data.accounts.find((x) => x.id === r.toAccountId);
+  if (!a || a.type !== 'credit_card' || !a.billingDay) return r.nextDueDate;
+  const st = cardStatus(a, data.transactions, now);
+  const settledTo = st.remaining > 0 ? st.day : ymdOf(st.next);
+  let d = r.nextDueDate;
+  while (d && d <= settledTo) {
+    if (r.frequency === 'once') return null;
+    const cur = parseYmdStr(d);
+    const first = new Date(cur.getFullYear(), cur.getMonth() + 1, 1);
+    d = ymdOf(new Date(first.getFullYear(), first.getMonth(), Math.min(r.dueDay || cur.getDate(), daysIn(first.getFullYear(), first.getMonth()))));
+  }
+  return d;
 }
 const amountFormat = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
@@ -168,12 +236,15 @@ function readFinanceData() {
     req.onsuccess = () => {
       const db = req.result;
       db.onversionchange = () => db.close();
-      const names = ['settings', 'recurring', 'accounts'];
+      const names = ['settings', 'recurring', 'accounts', 'transactions'];
       if (!names.every((n) => db.objectStoreNames.contains(n))) { db.close(); resolve(null); return; }
       const t = db.transaction(names);
       const out = {};
       for (const n of names) {
-        const r = t.objectStore(n).getAll();
+        // Only transactions since the last statement matter, which is at most a month back.
+        const r = n === 'transactions'
+          ? t.objectStore(n).index('date').getAll(IDBKeyRange.lowerBound(plusDays(new Date(), -33).toISOString()))
+          : t.objectStore(n).getAll();
         r.onsuccess = () => { out[n] = r.result; };
       }
       t.oncomplete = () => { db.close(); resolve(out); };
@@ -190,18 +261,20 @@ function dueItems(data, now) {
   const items = [];
   for (const r of data.recurring) {
     if (r.autoLog || r.type === 'income' || !r.nextDueDate) continue;
-    const n = daysBetween(now, parseYmdStr(r.nextDueDate));
+    const day = billDate(r, data, now);
+    if (!day) continue;
+    const n = daysBetween(now, parseYmdStr(day));
     if (n <= REMINDER_WINDOW_DAYS) items.push({ name: r.title, amount: r.amount, n });
   }
   for (const a of data.accounts) {
     if (a.type !== 'credit_card' || !a.dueDay) continue;
-    const due = cardDueNow(a, now);
-    if (!(due > 0)) continue;
-    const hasPayment = data.recurring.some((r) => r.type === 'transfer' && r.toAccountId === a.id && r.nextDueDate
-      && daysBetween(now, parseYmdStr(r.nextDueDate)) <= REMINDER_WINDOW_DAYS);
+    const { remaining, due } = cardStatus(a, data.transactions, now);
+    if (!(remaining > 0)) continue;
+    const hasPayment = data.recurring.some((r) => r.type === 'transfer' && r.toAccountId === a.id && r.nextDueDate && billDate(r, data, now)
+      && daysBetween(now, parseYmdStr(billDate(r, data, now))) <= REMINDER_WINDOW_DAYS);
     if (hasPayment) continue;
-    const n = daysBetween(now, nextDayOfMonth(a.dueDay, now));
-    if (n <= REMINDER_WINDOW_DAYS) items.push({ name: `${a.name} payment`, amount: due, n });
+    const n = daysBetween(now, due);
+    if (n <= REMINDER_WINDOW_DAYS) items.push({ name: `${a.name} payment`, amount: remaining, n });
   }
   return items.sort((x, y) => x.n - y.n);
 }

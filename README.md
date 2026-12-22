@@ -161,7 +161,7 @@ IndexedDB `pitaka-finance`, version **2**. Upgrades are additive only.
 
 | Store          | Key   | Holds |
 | -------------- | ----- | ----- |
-| `accounts`     | `id`  | `name`, `type` (`cash` / `bank` / `ewallet` / `credit_card`), `balance`, `color`, `order`; cards also `creditLimit`, `billingDay`, `dueDay`, `installments[]`; `reconciledAt` |
+| `accounts`     | `id`  | `name`, `type` (`cash` / `bank` / `ewallet` / `credit_card`), `balance`, `color`, `order`; cards also `creditLimit`, `billingDay`, `dueDay`, `installments[]`, `statement` (`date`, `amount`; only when typed in); `reconciledAt` |
 | `transactions` | `id`  | `type` (`expense` / `income` / `transfer` / `loan` / `adjust`), `amount`, `date` (ISO), `accountId`, `toAccountId`, `categoryId`, `splits[]`, `note`, `receiptImage` (data URL); links such as `recurringId`, `installmentId`, `peerId`, `p2pId`, `p2pDir`, `adjDir`. Indexed by `date` and `accountId` |
 | `categories`   | `id`  | `name`, `type` (`expense` / `income`), `color`, `icon` |
 | `budgets`      | `id`  | `categoryId` (or `overall`), `period` (`daily` / `weekly` / `monthly`), `amount` |
@@ -187,6 +187,18 @@ The theme is also mirrored in `localStorage` (`pitaka-theme`) so it applies befo
 - **Auto-logged bills** are recorded when the app opens or returns to the foreground on a new day. Missed occurrences are caught up (up to 60 per bill). A one-time bill is removed once logged.
 - **Reconcile:** a balance typed into *Check against bank balance*, or into an existing account's form, is logged as an `adjust` transaction for the difference. Deleting it restores the old balance. Switching an account between card and money account replaces the balance instead, because the number changes meaning.
 
+### Card statements
+
+For a card with a statement day:
+
+- Purchases up to and including the statement day are on that bill. Later ones are *Not billed yet* and go on the next bill.
+- **Due now** = the last statement − money paid into the card since. It is due on the first due day after the statement day.
+- A statement not fully paid by then shows as **overdue** until the next statement, which includes what is left.
+- Tap *Due now* in Plan to enter the bank's figure when it differs. It is stored on the card (`account.statement`), applies to that statement only and does not change the balance.
+- A monthly or one-time bill that transfers to the card follows its statement: once the statement is paid by any means, the bill moves to its next date (or shows *Settled*) and auto-log does not record a second payment. Deleting the payment brings the bill back.
+
+A card without a statement day treats everything it owes as due on the next due day.
+
 ### Card installments
 
 A card purchase, or part of what a card owes, can be converted into a monthly plan stored on the card (`account.installments`).
@@ -194,7 +206,7 @@ A card purchase, or part of what a card owes, can be converted into a monthly pl
 - The principal is already card debt, so creating a plan logs no transaction.
 - Interest is an add-on **% per month** of the amount converted, a **total** for the term, or an amount **per month**. On each billing date, that month's interest is logged as an expense under *Interest & fees*. An optional processing fee is logged once.
 - Amounts are split into whole centavos; leftovers go on the last month.
-- **Due now** = card balance − installment principal not billed yet. Pay card, Upcoming and reminders use it; credit-limit use and net worth use the full balance.
+- Installment principal not billed yet is never part of **Due now**. Each month joins the statement that covers its billing date. Pay card, Upcoming and reminders use Due now; credit-limit use and net worth use the full balance.
 - If the first billing date is in the past, months already billed are treated as part of the balance and their interest is not logged, unless you lower that count.
 - Months, interest and amounts can be edited only before the first month is billed. After that a plan can be renamed, **paid off early** (remaining principal becomes due now, future interest is dropped, an optional pre-termination fee is logged) or deleted (which also removes the interest and fees it logged).
 - While a purchase is on an active plan, its amount, account and type cannot be changed and it cannot be deleted.
@@ -264,7 +276,7 @@ For an exact-time alarm, use the `.ics` calendar download on a bill or card inst
 2. **Database changes:** raise `FinanceDB.version` and keep `onupgradeneeded` additive (create missing stores and indexes; never drop or rename).
 3. **Never roll back `FinanceDB.version`.** Once a phone has opened version *N*, a page built for an older version cannot open its data (`VersionError`). To undo a release, ship a fix that keeps the version at or above the highest one ever released.
 4. If you change the CDN URLs in `index.html`, change the `CDN` list in `sw.js` to match.
-5. `cardDueNow()` and the due-item logic exist in both `index.html` and `sw.js`. Keep them in step.
+5. The card statement logic (`cardStatement()` / `cardStatus()`), `billDate()` and the due-item logic exist in both `index.html` and `sw.js`. Keep them in step.
 
 ---
 

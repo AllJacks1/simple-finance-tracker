@@ -680,6 +680,16 @@ function nextMonthlyDay(day, from = new Date()) {
   return d;
 }
 
+/** The latest date (today or earlier) that falls on the given day of the month. */
+function prevMonthlyDay(day, from = new Date()) {
+  const f = startOfDay(from);
+  const on = (y, m) => new Date(y, m, Math.min(day, daysInMonth(y, m)));
+  const d = on(f.getFullYear(), f.getMonth());
+  if (d <= f) return d;
+  const p = new Date(f.getFullYear(), f.getMonth() - 1, 1);
+  return on(p.getFullYear(), p.getMonth());
+}
+
 function txFromRecurring(r, dueYmd) {
   return {
     id: uid(),
@@ -709,9 +719,11 @@ async function processRecurring() {
     let next = r.nextDueDate;
     let guard = 0;
     while (next && next <= today && guard++ < 60) {
-      const t = txFromRecurring(r, next);
-      applyTx(accMap, t, 1);
-      txs.push(t);
+      if (!cardBillPaidByHand(r, next)) {
+        const t = txFromRecurring(r, next);
+        applyTx(accMap, t, 1);
+        txs.push(t);
+      }
       next = advanceDate(next, r.frequency, r.dueDay);
     }
     const updated = { ...r, nextDueDate: next };
@@ -789,8 +801,85 @@ function instSummary(p) {
 
 /** Principal of active plans that the bank has not billed yet. */
 const unbilledPrincipal = (a) => r2(activePlans(a).reduce((s, p) => s + instSummary(p).unbilledPrincipal, 0));
-/** What the card wants paid now: its balance minus installment months not yet billed. */
-const cardDueNow = (a) => (isCard(a) ? r2(Math.max(0, a.balance - unbilledPrincipal(a))) : 0);
+/** Card debt outside installment months not billed yet. */
+const cardOwed = (a) => (isCard(a) ? r2(Math.max(0, a.balance - unbilledPrincipal(a))) : 0);
+
+/**
+ * The card's latest statement, or null when it has no statement day. Mirrored in sw.js.
+ * Purchases dated after the statement day belong to the next bill; money paid in after it pays this one.
+ * It works back from the current balance, so whatever is still unpaid from older statements is included.
+ */
+function cardStatement(a, now = new Date()) {
+  if (!isCard(a) || !a.billingDay) return null;
+  const date = prevMonthlyDay(a.billingDay, now);
+  const day = ymd(date);
+  const cut = addDays(date, 1).getTime();
+  let charges = 0, credits = 0;
+  const newCharges = new Map();
+  for (const t of state.transactions) {
+    if ((t.accountId !== a.id && t.toAccountId !== a.id) || new Date(t.date).getTime() < cut) continue;
+    const probe = { id: a.id, type: a.type, balance: 0 };
+    applyTx(new Map([[a.id, probe]]), t, 1);
+    if (probe.balance > 0) { charges += probe.balance; newCharges.set(t.id, probe.balance); } else credits -= probe.balance;
+  }
+  // A purchase converted to installments is billed month by month, not as one new charge.
+  for (const p of cardPlans(a)) {
+    if (newCharges.has(p.sourceTxId)) charges -= Math.min(p.principal, newCharges.get(p.sourceTxId));
+    for (const r of instSchedule(p).slice(0, clamp(p.billed || 0, 0, p.months))) if (r.date > day) charges += r.principal;
+  }
+  const owed = r2(a.balance - unbilledPrincipal(a));
+  const calculated = r2(Math.max(0, owed - charges + credits));
+  const edited = a.statement?.date === day;
+  const total = edited ? r2(a.statement.amount) : calculated;
+  const remaining = r2(Math.max(0, total - credits));
+  return {
+    date, day, calculated, edited, total, remaining, paid: r2(credits),
+    unbilled: r2(Math.max(0, owed - remaining)),
+    next: nextMonthlyDay(a.billingDay, addDays(date, 1)),
+    due: a.dueDay ? nextMonthlyDay(a.dueDay, addDays(date, 1)) : null,
+  };
+}
+
+/** What the card wants paid now: what is left of its last statement, or all it owes when it has no statement day. */
+const cardDueNow = (a) => { const st = cardStatement(a); return st ? st.remaining : cardOwed(a); };
+
+/** The card a bill pays, when that card has statements to follow. Weekly and yearly transfers keep their own dates. */
+function billCard(r) {
+  if (r.type !== 'transfer' || !['monthly', 'once'].includes(r.frequency)) return null;
+  const a = state.acc.get(r.toAccountId);
+  return isCard(a) && a.billingDay ? a : null;
+}
+
+/**
+ * When a bill is next due (yyyy-mm-dd), or null for a one-time bill that is settled.
+ * A bill that pays a card follows the card's statement: dates from earlier statements are over (anything
+ * unpaid is on the new one), and a paid statement needs no payment until the next. Nothing is stored,
+ * so deleting the payment brings the bill back. Mirrored in sw.js.
+ */
+function billDate(r, now = new Date()) {
+  const a = billCard(r);
+  if (!a) return r.nextDueDate;
+  const st = cardStatement(a, now);
+  const settledTo = st.remaining > 0 ? st.day : ymd(st.next);
+  let d = r.nextDueDate;
+  while (d && d <= settledTo) d = advanceDate(d, r.frequency, r.dueDay);
+  return d;
+}
+
+/** True when an auto-log card payment due on `day` was already paid by hand, so logging it would pay twice. */
+function cardBillPaidByHand(r, day) {
+  const a = billCard(r);
+  if (!a) return false;
+  const st = cardStatement(a);
+  if (day > st.day) return st.remaining <= 0;
+  const from = addDays(prevMonthlyDay(a.billingDay, addDays(parseYmd(day), -1)), 1).getTime();
+  const to = addDays(parseYmd(day), 1).getTime();
+  const paid = state.transactions.reduce((s, t) => {
+    const x = new Date(t.date).getTime();
+    return t.type === 'transfer' && t.toAccountId === a.id && t.recurringId !== r.id && x >= from && x < to ? s + t.amount : s;
+  }, 0);
+  return r2(paid) >= r.amount;
+}
 
 function instTx(cardId, p, kind, amount, day, base = new Date(), n = 0) {
   const label = { interest: 'interest', fee: 'processing fee', termination: 'pre-termination fee' }[kind];
@@ -1407,9 +1496,11 @@ function heroCard() {
 
 function cardCycle(a) {
   const now = new Date();
-  const due = a.dueDay ? nextMonthlyDay(a.dueDay, now) : null;
+  const st = cardStatement(a, now);
+  // With the last statement paid, the next date that matters is the one for the statement still to come.
+  const due = !a.dueDay ? null : !st ? nextMonthlyDay(a.dueDay, now) : st.remaining > 0 ? st.due : nextMonthlyDay(a.dueDay, addDays(st.next, 1));
   const stmt = a.billingDay ? nextMonthlyDay(a.billingDay, now) : null;
-  return { due, stmt, dueIn: due ? dayDiff(now, due) : null, stmtIn: stmt ? dayDiff(now, stmt) : null };
+  return { st, due, stmt, dueIn: due ? dayDiff(now, due) : null, stmtIn: stmt ? dayDiff(now, stmt) : null };
 }
 
 function accountsRail() {
@@ -1426,7 +1517,7 @@ function accountsRail() {
       const tone = util >= 100 ? 'bad' : util >= 75 ? 'warn' : util >= 30 ? 'accent' : 'good';
       const cyc = cardCycle(a);
       const dueBadge = cyc.dueIn !== null && cardDueNow(a) > 0
-        ? `<span class="badge ${cyc.dueIn <= 3 ? 'badge-bad' : cyc.dueIn <= 7 ? 'badge-warn' : 'badge-neutral'}">Due ${cyc.dueIn === 0 ? 'today' : cyc.dueIn + 'd'}</span>`
+        ? `<span class="badge ${cyc.dueIn <= 3 ? 'badge-bad' : cyc.dueIn <= 7 ? 'badge-warn' : 'badge-neutral'}">${cyc.dueIn < 0 ? 'Overdue' : `Due ${cyc.dueIn === 0 ? 'today' : cyc.dueIn + 'd'}`}</span>`
         : '';
       extra = `<div class="mt-3">${a.creditLimit ? progressBar(util, tone) : ''}
         <div class="mt-1.5 flex h-5 items-center justify-between gap-1"><span class="muted text-[11.5px]">${a.creditLimit ? Math.round(util) + '% of limit' : 'No limit set'}</span>${dueBadge}</div></div>`;
@@ -1463,13 +1554,15 @@ function upcomingItems(windowDays = 7) {
   const now = new Date();
   const items = [];
   for (const r of state.recurring) {
-    const d = parseYmd(r.nextDueDate);
+    const day = billDate(r, now);
+    if (!day) continue;
+    const d = parseYmd(day);
     const n = dayDiff(now, d);
     if (n <= windowDays) items.push({ kind: 'recurring', r, date: d, n });
   }
   for (const a of cardAccounts()) {
     if (!a.dueDay || cardDueNow(a) <= 0) continue;
-    const hasPayment = state.recurring.some((r) => r.type === 'transfer' && r.toAccountId === a.id && dayDiff(now, parseYmd(r.nextDueDate)) <= windowDays);
+    const hasPayment = state.recurring.some((r) => r.type === 'transfer' && r.toAccountId === a.id && billDate(r, now) && dayDiff(now, parseYmd(billDate(r, now))) <= windowDays);
     if (hasPayment) continue;
     const { due, dueIn } = cardCycle(a);
     if (dueIn <= windowDays) items.push({ kind: 'card', a, date: due, n: dueIn });
@@ -1675,15 +1768,15 @@ function budgetsSection() {
 
 function billsSection() {
   const now = new Date();
-  const rows = state.recurring.map((r) => {
-    const n = dayDiff(now, parseYmd(r.nextDueDate));
+  const bills = state.recurring.map((r) => ({ r, day: billDate(r, now) })).sort((x, y) => String(x.day || '9999').localeCompare(String(y.day || '9999')));
+  const rows = bills.map(({ r, day }) => {
     const c = r.type === 'transfer' ? { icon: 'swap', color: '#71717A' } : catOf(r.categoryId);
     return `<div class="flex items-center gap-1">
       <button type="button" class="row min-w-0 flex-1" data-action="recurring-open" data-id="${r.id}">
         ${iconBubble(c.icon, c.color, 'h-9 w-9', 'h-4 w-4')}
         <span class="min-w-0 flex-1">
           <span class="block truncate text-[14.5px] font-medium">${esc(r.title)}</span>
-          <span class="mt-0.5 flex items-center gap-1.5">${dueBadge(n)}${r.autoLog ? '<span class="badge badge-accent">Auto</span>' : ''}<span class="muted truncate text-[12px]">${FREQ_LABEL[r.frequency]} · ${fmtDate(parseYmd(r.nextDueDate))}</span></span>
+          <span class="mt-0.5 flex items-center gap-1.5">${day ? dueBadge(dayDiff(now, parseYmd(day))) : '<span class="badge badge-good">Settled</span>'}${r.autoLog ? '<span class="badge badge-accent">Auto</span>' : ''}<span class="muted truncate text-[12px]">${FREQ_LABEL[r.frequency]} · ${fmtDate(parseYmd(day || r.nextDueDate))}</span></span>
         </span>
         <span class="shrink-0 text-[14px] font-semibold ${r.type === 'income' ? 'text-emerald-600 dark:text-emerald-400' : ''}">${money(r.amount, { sign: r.type === 'income' })}</span>
       </button>
@@ -1700,13 +1793,19 @@ function billsSection() {
     const monthly = r2(plans.reduce((s, p) => s + planAmountNow(p), 0));
     const toBill = r2(plans.reduce((s, p) => s + instSummary(p).leftToBill, 0));
     const needsCheck = plans.length && (a.balance < unbilledPrincipal(a) - 0.005 || plans.some((p) => p.sourceTxId && !state.transactions.some((t) => t.id === p.sourceTxId)));
-    const inst = plans.length ? `${needsCheck ? `<button type="button" class="mt-3 flex w-full items-center gap-2 rounded-xl bg-amber-500/10 px-3 py-2 text-left text-[12.5px] font-medium text-amber-800 outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/60 dark:text-amber-300" data-action="inst-list" data-id="${a.id}">${icon('alert', 'h-4 w-4 shrink-0')}Installments need a check: Due now may be wrong</button>` : ''}<div class="mt-3 grid grid-cols-2 gap-2">
-        <div class="card-inset px-3 py-2.5"><div class="muted text-[11.5px] font-medium">Due now</div><div class="truncate text-[15px] font-semibold">${money(due)}</div></div>
-        <button type="button" class="card-inset press min-w-0 px-3 py-2.5 text-left outline-none hover:bg-zinc-200/60 focus-visible:ring-2 focus-visible:ring-indigo-500/60 dark:hover:bg-zinc-800/60" data-action="inst-list" data-id="${a.id}" aria-label="${esc(a.name)} installments: ${plans.length} active, ${money(monthly)} a month">
+    const st = cyc.st;
+    const stBox = st ? `<button type="button" class="card-inset press min-w-0 px-3 py-2.5 text-left outline-none hover:bg-zinc-200/60 focus-visible:ring-2 focus-visible:ring-indigo-500/60 dark:hover:bg-zinc-800/60" data-action="card-statement" data-id="${a.id}" aria-label="${esc(a.name)} statement of ${fmtDate(st.date)}: ${money(due)} due">
+          <div class="muted flex items-center justify-between text-[11.5px] font-medium"><span class="truncate">Due now</span>${icon('chevronRight', 'h-3.5 w-3.5 shrink-0')}</div>
+          <div class="truncate text-[15px] font-semibold">${money(due)}</div>
+          <div class="muted truncate text-[11.5px]">${fmtDate(st.date)} bill${st.total <= 0 ? ': none' : due <= 0 ? ' paid' : st.paid > 0 ? ` of ${money(st.total)}` : ''}</div></button>
+        <div class="card-inset min-w-0 px-3 py-2.5"><div class="muted text-[11.5px] font-medium">Not billed yet</div><div class="truncate text-[15px] font-semibold">${money(st.unbilled)}</div><div class="muted truncate text-[11.5px]">On the ${fmtDate(st.next)} bill</div></div>` : '';
+    const inst = plans.length || st ? `${needsCheck ? `<button type="button" class="mt-3 flex w-full items-center gap-2 rounded-xl bg-amber-500/10 px-3 py-2 text-left text-[12.5px] font-medium text-amber-800 outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/60 dark:text-amber-300" data-action="inst-list" data-id="${a.id}">${icon('alert', 'h-4 w-4 shrink-0')}Installments need a check: Due now may be wrong</button>` : ''}<div class="mt-3 grid grid-cols-2 gap-2">
+        ${stBox || `<div class="card-inset px-3 py-2.5"><div class="muted text-[11.5px] font-medium">Due now</div><div class="truncate text-[15px] font-semibold">${money(due)}</div></div>`}
+        ${plans.length ? `<button type="button" class="card-inset press min-w-0 ${st ? 'col-span-2 ' : ''}px-3 py-2.5 text-left outline-none hover:bg-zinc-200/60 focus-visible:ring-2 focus-visible:ring-indigo-500/60 dark:hover:bg-zinc-800/60" data-action="inst-list" data-id="${a.id}" aria-label="${esc(a.name)} installments: ${plans.length} active, ${money(monthly)} a month">
           <div class="muted flex items-center justify-between text-[11.5px] font-medium"><span class="truncate">${plans.length} ${plans.length === 1 ? 'installment' : 'installments'}</span>${icon('chevronRight', 'h-3.5 w-3.5 shrink-0')}</div>
           <div class="truncate text-[15px] font-semibold">${money(monthly)}<span class="muted text-[12px] font-medium"> /mo</span></div>
-          <div class="muted truncate text-[11.5px]">${money(toBill)} to bill</div></button>
-      </div>` : '';
+          <div class="muted truncate text-[11.5px]">${money(toBill)} to bill</div></button>` : ''}
+      </div>` : a.balance > 0 ? '<p class="muted mt-3 text-[12px] leading-relaxed">Everything owed counts as due. Add a statement day to move new purchases to the next bill.</p>' : '';
     return `<div class="card p-4">
       <div class="flex items-center gap-3">
         ${iconBubble('card', a.color, 'h-9 w-9', 'h-4 w-4')}
@@ -1721,10 +1820,10 @@ function billsSection() {
       ${inst}
       <div class="mt-3 flex flex-wrap items-center gap-1.5">
         ${cyc.stmtIn !== null ? `<span class="badge badge-neutral">${icon('calendar', 'h-3 w-3')}Statement ${countdown(cyc.stmtIn)}</span>` : ''}
-        ${cyc.dueIn !== null ? `<span class="badge ${due > 0 && cyc.dueIn <= 3 ? 'badge-bad' : due > 0 && cyc.dueIn <= 7 ? 'badge-warn' : 'badge-neutral'}">${icon('bell', 'h-3 w-3')}Due ${countdown(cyc.dueIn)}</span>` : ''}
+        ${cyc.dueIn !== null ? `<span class="badge ${due > 0 && cyc.dueIn <= 3 ? 'badge-bad' : due > 0 && cyc.dueIn <= 7 ? 'badge-warn' : 'badge-neutral'}">${icon('bell', 'h-3 w-3')}${cyc.dueIn < 0 ? `Overdue ${-cyc.dueIn}d` : `Due ${countdown(cyc.dueIn)}`}</span>` : ''}
         <span class="flex-1"></span>
         ${plans.length ? '' : `<button type="button" class="btn btn-ghost btn-sm h-8" data-action="inst-list" data-id="${a.id}">Installments</button>`}
-        ${a.balance > 0 ? `<button type="button" class="btn btn-secondary btn-sm h-8" data-action="card-pay" data-id="${a.id}">Pay card</button>` : ''}
+        ${a.balance > 0 || due > 0 ? `<button type="button" class="btn btn-secondary btn-sm h-8" data-action="card-pay" data-id="${a.id}">Pay card</button>` : ''}
       </div>
     </div>`;
   }).join('');
@@ -2628,6 +2727,7 @@ function openAccountForm(existing = null) {
         let adj = null;
         if (live) {
           acc.installments = live.installments;
+          acc.statement = live.statement;
           acc.balance = live.balance;
           // A typed balance is logged as an adjustment, unless the account switched between card
           // and money account, where the number changes meaning and simply replaces the old one.
@@ -2737,6 +2837,40 @@ function openCardPayment(a) {
   openTransactionForm(null, { type: 'transfer', amount: due > 0 ? String(due) : '', accountId: from.id, toAccountId: a.id, note: `${a.name} payment` });
 }
 
+/** The last statement: what Pitaka worked out, and a place to type the bank's figure when it differs. */
+function openCardStatement(card) {
+  const st = cardStatement(card);
+  if (!st) return;
+  const line = (k, v) => `<div class="flex items-center justify-between py-2.5 text-[14px]"><span class="muted">${k}</span><span class="font-semibold">${v}</span></div>`;
+  openSheet({
+    title: `${fmtDate(st.date)} statement`,
+    body: `<form id="st-form" novalidate autocomplete="off">
+      <div class="card-inset divide-y divide-zinc-200/70 px-4 dark:divide-zinc-800/80">
+        ${line(st.edited ? 'Bill (you entered)' : 'Bill', money(st.total))}
+        ${line('Paid since', money(st.paid))}
+        ${line(st.due ? `Left to pay by ${fmtDate(st.due)}` : 'Left to pay', money(st.remaining))}
+      </div>
+      <label class="mt-4 block"><span class="label">Amount on the bank's statement</span><input id="st-amount" class="field text-[17px] font-semibold" inputmode="decimal" placeholder="${st.calculated.toFixed(2)}" value="${st.edited ? st.total.toFixed(2) : ''}" /></label>
+      <p class="muted mt-1.5 text-[12.5px] leading-relaxed">Pitaka works out ${money(st.calculated)} from what you logged up to ${fmtDate(st.date)}. If the bank billed a different amount, enter it here. It applies to this statement only and does not change what the card owes. Leave it blank to use Pitaka's figure.</p>
+      <button type="submit" class="btn btn-primary mt-5 w-full">Save</button>
+    </form>`,
+    mount(el, layer) {
+      el.querySelector('#st-form').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const raw = el.querySelector('#st-amount').value.trim();
+        if (raw && !AMOUNT_RE.test(raw)) { toast('Enter the bill as an amount, e.g. 4500.', { tone: 'warn' }); return; }
+        const live = state.acc.get(card.id);
+        if (!live) { layer.close(); return; }
+        try {
+          await FinanceDB.put('accounts', { ...live, statement: raw ? { date: st.day, amount: parseAmount(raw) } : null });
+          await loadState(); layer.close(); render();
+          toast(`${money(cardDueNow(state.acc.get(card.id)))} left to pay on ${live.name}`, { tone: 'success' });
+        } catch (err) { reportError(err, 'Not saved'); }
+      });
+    },
+  });
+}
+
 /* =====================================================================
    Card installments: sheets
    ===================================================================== */
@@ -2791,7 +2925,7 @@ function openInstallments(card) {
         <div class="card-inset px-3 py-2.5"><div class="muted text-[12px] font-medium">Each month</div><div class="truncate text-[15px] font-semibold">${money(monthly)}</div></div>
         <div class="card-inset px-3 py-2.5"><div class="muted text-[12px] font-medium">Still to bill</div><div class="truncate text-[15px] font-semibold">${money(toBill)}</div></div>
       </div>
-      <p class="muted mt-2 text-[12.5px] leading-relaxed">Due now is ${money(cardDueNow(a))}: the card balance minus installment months not billed yet.</p>` : ''}
+      <p class="muted mt-2 text-[12.5px] leading-relaxed">Due now is ${money(cardDueNow(a))}. Installment months not billed yet are left out.</p>` : ''}
       ${mismatch ? `<div class="mt-3 flex gap-2.5 rounded-xl bg-amber-500/10 px-3.5 py-3 text-[13px] leading-relaxed text-amber-800 dark:text-amber-300">${icon('alert', 'mt-0.5 h-4 w-4 shrink-0')}<span>${esc(a.name)} owes less than the installments still to bill. A converted purchase may have been deleted, or the balance edited. Check the card balance or the plans.</span></div>` : ''}
       ${orphans.length ? `<div class="mt-3 flex gap-2.5 rounded-xl bg-amber-500/10 px-3.5 py-3 text-[13px] leading-relaxed text-amber-800 dark:text-amber-300">${icon('alert', 'mt-0.5 h-4 w-4 shrink-0')}<span>The purchase behind ${orphans.map((p) => `“${esc(p.title)}”`).join(', ')} was deleted, so Due now may be too low. Delete the plan if it no longer applies.</span></div>` : ''}
       ${active.length ? `<div class="-mx-2 mt-3">${active.map((p) => planRow(a, p)).join('')}</div>` : '<p class="muted py-2 text-[13.5px]">No active plans. Finished plans are below.</p>'}
@@ -2935,7 +3069,7 @@ function openInstallmentForm({ card = null, source = null, existing = null } = {
         if (!Number.isInteger(already) || already < 0 || already > d.past) return fail(`Months already billed must be between 0 and ${d.past}.`);
         if (already >= d.p.months) return fail('Every month is already billed, so there is nothing left to track.');
         const unbilled = r2(d.rows.slice(already).reduce((s, r) => s + r.principal, 0));
-        const room = r2(cardDueNow(a) + (existing ? instSummary(existing).unbilledPrincipal : 0));
+        const room = r2(cardOwed(a) + (existing ? instSummary(existing).unbilledPrincipal : 0));
         if (unbilled > room + 0.005) return fail(`That is more than ${a.name} owes now (${money(room)}). Log the purchase on this card first.`);
         err.classList.add('hidden');
 
@@ -3220,7 +3354,7 @@ function openSplitCalculator() {
 function openRecurringForm(existing = null) {
   if (!state.accounts.length) { toast('Add an account first.', { tone: 'warn' }); openAccountForm(); return; }
   const f = existing
-    ? { ...existing, amount: String(existing.amount) }
+    ? { ...existing, amount: String(existing.amount), nextDueDate: billDate(existing) || existing.nextDueDate }
     : { title: '', type: 'expense', amount: '', categoryId: '', accountId: state.accounts[0].id, toAccountId: '', frequency: 'monthly', nextDueDate: todayYmd(), autoLog: false };
   openSheet({
     title: existing ? 'Edit bill' : 'New bill',
@@ -3261,7 +3395,7 @@ function openRecurringForm(existing = null) {
         host.querySelector('#r-auto').onclick = () => { sync(); f.autoLog = !f.autoLog; draw(); };
         host.querySelector('#r-ics')?.addEventListener('click', () => { sync(); downloadRecurringIcs({ ...existing, ...f, amount: parseAmount(f.amount) }); });
         host.querySelector('#r-skip')?.addEventListener('click', async () => {
-          const next = advanceDate(existing.nextDueDate, existing.frequency, existing.dueDay);
+          const next = advanceDate(billDate(existing) || existing.nextDueDate, existing.frequency, existing.dueDay);
           await FinanceDB.put('recurring', { ...existing, nextDueDate: next }); await loadState(); layer.close(); render();
           toast(`Skipped. Next due ${fmtDate(parseYmd(next))}`, { action: 'Undo', onAction: async () => { await FinanceDB.put('recurring', existing); await loadState(); render(); } });
         });
@@ -3305,10 +3439,11 @@ async function logRecurringNow(r) {
     openRecurringForm(r);
     return;
   }
-  const due = r.nextDueDate <= todayYmd() ? r.nextDueDate : todayYmd();
+  const day = billDate(r) || r.nextDueDate;
+  const due = day <= todayYmd() ? day : todayYmd();
   const t = txFromRecurring(r, due);
-  if (r.nextDueDate > todayYmd()) t.date = new Date().toISOString();
-  const updated = { ...r, nextDueDate: advanceDate(r.nextDueDate, r.frequency, r.dueDay) };
+  if (day > todayYmd()) t.date = new Date().toISOString();
+  const updated = { ...r, nextDueDate: advanceDate(day, r.frequency, r.dueDay) };
   const accMap = cloneAccounts([t.accountId, t.toAccountId]);
   applyTx(accMap, t, 1);
   try {
@@ -3716,7 +3851,8 @@ function validateBackup(json) {
   for (const a of data.accounts) {
     if (typeof a.balance === 'string' && /^-?\d+(\.\d+)?$/.test(a.balance.trim())) a.balance = r2(Number(a.balance));
     if (!isText(a.name) || !ACCOUNT_TYPES[a.type] || !COLOR_RE.test(a.color || '') || !num(a.balance, -Infinity)
-      || !optAmount(a, 'creditLimit') || !optDay(a.billingDay) || !optDay(a.dueDay)) bad('accounts');
+      || !optAmount(a, 'creditLimit') || !optDay(a.billingDay) || !optDay(a.dueDay)
+      || !(a.statement == null || (typeof a.statement === 'object' && plausibleYmd(a.statement.date) && amount(a.statement, 'amount')))) bad('accounts');
   }
   for (const c of data.categories) {
     if (!isText(c.name) || !['expense', 'income'].includes(c.type) || !COLOR_RE.test(c.color || '') || !optText(c.icon)) bad('categories');
@@ -4618,9 +4754,10 @@ document.addEventListener('click', async (e) => {
     case 'people-all': openPeopleList(); break;
     case 'person-open': { const c = contactOf(id); if (c) openPersonDetail(c); break; }
     case 'recurring-new': openRecurringForm(); break;
+    case 'card-statement': { const a = state.acc.get(id); if (a) openCardStatement(a); break; }
     case 'recurring-open': { const r = findBy(state.recurring, id); if (r) openRecurringForm(r); break; }
     case 'recurring-log': { const r = findBy(state.recurring, id); if (r) logRecurringNow(r); break; }
-    case 'ics-recurring': { const r = findBy(state.recurring, id); if (r) downloadRecurringIcs(r); break; }
+    case 'ics-recurring': { const r = findBy(state.recurring, id); if (r) downloadRecurringIcs({ ...r, nextDueDate: billDate(r) || r.nextDueDate }); break; }
     case 'ics-card': { const a = state.acc.get(id); if (a) downloadCardIcs(a); break; }
     case 'budget-new': openBudgetForm(); break;
     case 'split-calc': openSplitCalculator(); break;

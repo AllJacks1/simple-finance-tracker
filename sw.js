@@ -1,5 +1,5 @@
 /* Pitaka service worker: precache on install, stale-while-revalidate at runtime. */
-const VERSION = 'pitaka-v13';
+const VERSION = 'pitaka-v14';
 const CACHE = `pitaka-cache-${VERSION}`;
 
 // Icons are real files, not data URLs, so Chrome on Android can install a full app (WebAPK) instead of a shortcut.
@@ -281,7 +281,7 @@ function dueItems(data, now) {
 
 const whenText = (n) => (n < 0 ? `${-n}d overdue` : n === 0 ? 'today' : n === 1 ? 'tomorrow' : `in ${n} days`);
 
-function reminderText(items, currency) {
+function reminderText(items, currency, hideAmounts) {
   const overdue = items.filter((i) => i.n < 0).length;
   const dueToday = items.filter((i) => i.n === 0).length;
   let title;
@@ -292,7 +292,7 @@ function reminderText(items, currency) {
   else if (overdue) title = `${overdue} overdue, ${items.length - overdue} coming up`;
   else if (dueToday) title = `${dueToday} due today, ${items.length - dueToday} coming up`;
   else title = `${items.length} bills due soon`;
-  const lines = items.slice(0, 4).map((i) => `${i.name} · ${currency}${amountFormat.format(Math.abs(i.amount))} · ${whenText(i.n)}`);
+  const lines = items.slice(0, 4).map((i) => `${i.name}${hideAmounts ? '' : ` · ${currency}${amountFormat.format(Math.abs(i.amount))}`} · ${whenText(i.n)}`);
   if (items.length > 4) lines.push(`+${items.length - 4} more`);
   return { title, body: lines.join('\n') };
 }
@@ -339,7 +339,7 @@ async function checkDueReminders({ test = false } = {}) {
     if (!test) return;
   }
   const { title, body } = items.length
-    ? reminderText(items, settings.currency || '₱')
+    ? reminderText(items, settings.currency || '₱', settings.hideAmounts)
     : { title: 'Reminders are on', body: `Nothing is due in the next ${REMINDER_WINDOW_DAYS} days.` };
   const hour = now.getHours();
   await self.registration.showNotification(title, {

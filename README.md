@@ -16,6 +16,7 @@ A private, offline-first personal finance tracker that runs as an installable we
 - [Installing on a phone](#installing-on-a-phone)
 - [Data model](#data-model)
 - [Money rules](#money-rules)
+- [Hide amounts](#hide-amounts)
 - [Send to person (QR codes)](#send-to-person-qr-codes)
 - [Bill reminders](#bill-reminders)
 - [Backups and export](#backups-and-export)
@@ -30,6 +31,7 @@ A private, offline-first personal finance tracker that runs as an installable we
 
 **Home**
 - Net worth or Safe to spend at a glance (tap the header pill to switch), with money in and spent this month.
+- **Hide amounts:** tap the eye in the header to show every amount as `₱••••` in public. It stays on until tapped again. See [Hide amounts](#hide-amounts).
 - *Left to spend today* for each budget (daily allowance).
 - Accounts rail with share of funds, card utilisation and due badges.
 - Quick-add buttons: one tap logs a saved expense (coffee, commute, lunch).
@@ -168,7 +170,7 @@ IndexedDB `pitaka-finance`, version **2**. Upgrades are additive only.
 | `recurring`    | `id`  | Bills: `title`, `type`, `amount`, `frequency` (`once` / `weekly` / `monthly` / `yearly`), `nextDueDate`, `dueDay`, `autoLog`, accounts, category |
 | `goals`        | `id`  | Sinking funds: `name`, `targetAmount`, `savedAmount`, `linkedAccountId`, `deadline` |
 | `templates`    | `id`  | Quick-add buttons: `label`, `amount`, `categoryId`, `accountId`, `note` |
-| `settings`     | `key` | `currency`, `theme`, `heroMode`, `profile`, `reminders`, `lastBackupAt`, `backupSince`, `backupSnoozeUntil`, `seeded`, `storagePersisted` |
+| `settings`     | `key` | `currency`, `theme`, `heroMode`, `hideAmounts`, `profile`, `reminders`, `lastBackupAt`, `backupSince`, `backupSnoozeUntil`, `seeded`, `storagePersisted` |
 | `contacts`     | `id`  | People from QR codes: `name`, `accountId`, `accountName`, `currency`, `renamed` (added in v2) |
 
 Balances are stored on accounts and updated with every transaction. Card balances hold **debt owed** (positive = you owe), so an expense on a card raises its balance and a payment lowers it.
@@ -210,6 +212,19 @@ A card purchase, or part of what a card owes, can be converted into a monthly pl
 - If the first billing date is in the past, months already billed are treated as part of the balance and their interest is not logged, unless you lower that count.
 - Months, interest and amounts can be edited only before the first month is billed. After that a plan can be renamed, **paid off early** (remaining principal becomes due now, future interest is dropped, an optional pre-termination fee is logged) or deleted (which also removes the interest and fees it logged).
 - While a purchase is on an active plan, its amount, account and type cannot be changed and it cannot be deleted.
+
+---
+
+## Hide amounts
+
+The eye in the header masks amounts on every tab, sheet, message and chart, and leaves them out of bill reminders.
+
+- `money()` does the masking, so any new amount on screen must go through it. Pass `{ reveal: true }` only for files and amounts that must be checked.
+- Amount fields show dots until tapped, so editing still works.
+- Percentages, bars, chart shapes and names or notes stay visible.
+- An amount received by QR code stays visible on its confirmation sheet, because it must be checked before saving.
+- Backups, CSV and calendar files keep the real amounts.
+- The setting stays with the phone through restore and *Clear all data*. It is a screen mask, not a lock: anyone holding the phone can turn it off.
 
 ---
 
